@@ -9,6 +9,8 @@ from tictactoe import (init_db, get_game, get_active_game, create_lobby, join_lo
     format_lobby_message, format_game_message, format_game_over_message)
 from chat_activity import register_chat_handlers, track_group_message
 from message_log import register_message_log
+from filter_media import serialize_filter, send_filter
+from user_errors import friendly_error
 
 try:
     init_db()
@@ -515,39 +517,6 @@ def format_alert_message(msg_key, default_msg, target_user):
     # Escape the user name — the message is rendered with parse_mode="HTML"
     t_name = html.escape(str(getattr(target_user, 'first_name', t_id)))
     return msg.replace("{name}", t_name).replace("{id}", t_id)
-
-def friendly_error(e):
-    """Convert raw exceptions (especially Telegram API errors) into clean,
-    user-friendly English messages. Raw details go to logs, not chats."""
-    try:
-        logger.error(f"User-facing error details: {e}")
-    except Exception:
-        pass
-    try:
-        msg = str(e).lower()
-    except Exception:
-        msg = ""
-    if "message can't be deleted" in msg or "message to delete not found" in msg:
-        return "I don't have permission to delete messages. Please give me the Delete Messages admin right."
-    if ("not enough rights" in msg or "need administrator" in msg
-            or "admin rights" in msg or "have no rights" in msg
-            or "not an administrator" in msg or "bot is not an admin" in msg
-            or "need admin" in msg):
-        return "I don't have permission to do that. Please make me an admin with the required rights."
-    if "user is an administrator" in msg or "can't demote" in msg:
-        return "I can't take action against another admin."
-    if ("user not found" in msg or "user_id_invalid" in msg
-            or "peer_id_invalid" in msg or "user_id is empty" in msg):
-        return "I couldn't find that user. Please reply to their message or use a valid @username."
-    if "bot is not a member" in msg or "bot was kicked" in msg or "bot_kicked" in msg:
-        return "I'm not a member of this chat anymore."
-    if "message not modified" in msg:
-        return "Nothing to update."
-    if "too many requests" in msg or "retry after" in msg or "flood" in msg:
-        return "Telegram is rate-limiting me right now. Please try again in a moment."
-    if "chat not found" in msg:
-        return "Chat not found."
-    return "Something went wrong. Please try again later."
 
 def get_target_user(message):
     """
@@ -1574,7 +1543,7 @@ def register_handlers(bot):
             markup.add(InlineKeyboardButton("Click to unmute", callback_data=f"unmute_{t_id}"))
             bot.reply_to(message, format_alert_message("msg_after_mute", "🔇 User <b>{name}</b> (<code>{id}</code>) has been <b>muted</b>.", target), parse_mode="HTML", reply_markup=markup)
         except Exception as e:
-            bot.reply_to(message, str(e))
+            bot.reply_to(message, f"❌ Could not complete the action. {friendly_error(e)}")
 
     # ── Shadow Admin Commands ──
     @bot.message_handler(commands=['s_ban'])
@@ -1663,7 +1632,7 @@ def register_handlers(bot):
             name = getattr(target, 'first_name', str(t_id))
             bot.reply_to(message, f"🔊 User <b>{name}</b> (<code>{t_id}</code>) has been <b>unmuted</b>.", parse_mode="HTML")
         except Exception as e:
-            bot.reply_to(message, str(e))
+            bot.reply_to(message, f"❌ Could not complete the action. {friendly_error(e)}")
 
     # ── /unban ──
     @bot.message_handler(commands=['unban'])
@@ -2303,7 +2272,7 @@ def register_handlers(bot):
             bot.pin_chat_message(message.chat.id, message.reply_to_message.message_id)
             bot.reply_to(message, "📌 Message pinned!")
         except Exception as e:
-            bot.reply_to(message, str(e))
+            bot.reply_to(message, f"❌ Could not complete the action. {friendly_error(e)}")
 
     # ── /unpin ──
     @bot.message_handler(commands=['unpin'])
@@ -2315,7 +2284,7 @@ def register_handlers(bot):
             bot.unpin_all_chat_messages(message.chat.id)
             bot.reply_to(message, "📌 All messages unpinned!")
         except Exception as e:
-            bot.reply_to(message, str(e))
+            bot.reply_to(message, f"❌ Could not complete the action. {friendly_error(e)}")
 
     # ── /report — reply to a message to notify all admins ──
     @bot.message_handler(commands=['report'])
@@ -2597,28 +2566,34 @@ def register_handlers(bot):
     @bot.message_handler(commands=['addfilter'])
     def cmd_addfilter(message):
         if message.chat.type not in ['group', 'supergroup']:
-            return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+            return bot.reply_to(message, "⚠️ Filters can only be added in a group. Please use this command in your group.")
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username):
+            return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
-        if len(parts) < 2:
-            return bot.reply_to(message, "Format: /addfilter <keyword> (reply to media/text)")
+        if len(parts) < 2 or not parts[1].strip():
+            return bot.reply_to(message,
+                "⚠️ Missing filter keyword.\n\n"
+                "Reply to the message you want the bot to send and use:\n"
+                "/addfilter <keyword>\n\nExample: /addfilter hello")
         keyword = parts[1].strip()
         if not message.reply_to_message:
-            return bot.reply_to(message, "You must reply to the content you want to set as the filter response.")
-        m = message.reply_to_message
-        filter_data = {}
-        if m.text:
-            filter_data = {"type": "text", "text": m.text}
-        elif m.photo:
-            filter_data = {"type": "photo", "file_id": m.photo[-1].file_id, "caption": m.caption or ""}
-        elif m.sticker:
-            filter_data = {"type": "sticker", "file_id": m.sticker.file_id}
-        elif m.animation:
-            filter_data = {"type": "gif", "file_id": m.animation.file_id}
-        else:
-            return bot.reply_to(message, "Unsupported media type.")
-        db.add_filter(message.chat.id, keyword, filter_data)
-        bot.reply_to(message, f"✅ Filter '<code>{keyword}</code>' added!", parse_mode="HTML")
+            return bot.reply_to(message,
+                "⚠️ No response message selected.\n\n"
+                "Reply to the text or media you want to save, then send /addfilter " + keyword)
+        filter_data = serialize_filter(message.reply_to_message)
+        if filter_data is None:
+            return bot.reply_to(message,
+                "⚠️ This message type isn't supported as a filter response.\n\n"
+                "Supported: text, photo, GIF, sticker, video, voice message, audio, video note and document.")
+        try:
+            saved = db.add_filter(message.chat.id, keyword, filter_data)
+        except Exception:
+            logger.exception("Failed to save filter in chat %s", message.chat.id)
+            saved = False
+        if not saved:
+            return bot.reply_to(message,
+                "❌ Couldn't save the filter because of a database error. Please try again later or contact the bot owner.")
+        bot.reply_to(message, f"✅ Filter '<code>{html.escape(keyword)}</code>' added!", parse_mode="HTML")
 
     # ── /removefilter ──
     @bot.message_handler(commands=['removefilter'])
@@ -2628,7 +2603,7 @@ def register_handlers(bot):
         if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) < 2:
-            return bot.reply_to(message, "Format: /removefilter <keyword>")
+            return bot.reply_to(message, "⚠️ Missing filter keyword. Use /removefilter <keyword> (example: /removefilter hello).")
         db.remove_filter(message.chat.id, parts[1].strip())
         bot.reply_to(message, f"✅ Filter '<code>{parts[1].strip()}</code>' removed.", parse_mode="HTML")
 
@@ -2899,7 +2874,7 @@ def register_handlers(bot):
                 db.update_group_setting(message.chat.id, "bad_words", bad_words)
             bot.reply_to(message, f"🔇 <b>Auto-Mod:</b> Added '<code>{word}</code>' to the filter list.", parse_mode="HTML")
         else:
-            bot.reply_to(message, "Format: /addbadword <word>")
+            bot.reply_to(message, "⚠️ Missing word. Use /addbadword <word> (example: /addbadword spam).")
 
     # ── /delbadword ──
     @bot.message_handler(commands=['delbadword'])
@@ -2919,7 +2894,7 @@ def register_handlers(bot):
             else:
                 bot.reply_to(message, "That word is not in the filter.")
         else:
-            bot.reply_to(message, "Format: /delbadword <word>")
+            bot.reply_to(message, "⚠️ Missing word. Use /delbadword <word> (example: /delbadword spam).")
 
     # ── /approve ──
     @bot.message_handler(commands=['approve'])
@@ -3148,7 +3123,7 @@ def register_handlers(bot):
             except Exception:
                 bot.reply_to(message, "⚠️ Failed. Ensure I have 'Change Group Info' admin rights.")
         else:
-            bot.reply_to(message, "Format: /settitle <New Title>")
+            bot.reply_to(message, "⚠️ Missing title. Use /settitle <new title>.")
 
     # ── /setdesc ──
     @bot.message_handler(commands=['setdesc'])
@@ -3164,7 +3139,7 @@ def register_handlers(bot):
             except Exception:
                 bot.reply_to(message, "⚠️ Failed. Ensure I have 'Change Group Info' admin rights.")
         else:
-            bot.reply_to(message, "Format: /setdesc <New Description>")
+            bot.reply_to(message, "⚠️ Missing description. Use /setdesc <new description>.")
 
     # ── /send ──
     @bot.message_handler(commands=['send'])
@@ -3174,7 +3149,7 @@ def register_handlers(bot):
         if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) < 2:
-            return bot.reply_to(message, "Format: /send <message>")
+            return bot.reply_to(message, "⚠️ Missing message. Use /send <message>.")
         try:
             bot.send_message(message.chat.id, parts[1])
             try:
@@ -3987,21 +3962,9 @@ def register_handlers(bot):
         for trigger, f_data in filters.items():
             pattern = rf"\b{re.escape(trigger)}\b"
             if re.search(pattern, text_lower):
-                ftype = f_data.get("type")
                 try:
-                    if ftype == "text":
-                        bot.reply_to(message, f_data.get("text"))
-                    elif ftype == "photo":
-                        bot.send_photo(message.chat.id, f_data.get("file_id"),
-                                       caption=f_data.get("caption"),
-                                       reply_to_message_id=message.message_id)
-                    elif ftype == "sticker":
-                        bot.send_sticker(message.chat.id, f_data.get("file_id"),
-                                         reply_to_message_id=message.message_id)
-                    elif ftype == "gif":
-                        bot.send_animation(message.chat.id, f_data.get("file_id"),
-                                           reply_to_message_id=message.message_id)
-                except Exception:
-                    pass
+                    send_filter(bot, message, f_data)
+                except Exception as e:
+                    logger.warning("Failed to send filter reply in chat %s: %s", message.chat.id, e)
                 break
 
