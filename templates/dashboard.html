@@ -1256,7 +1256,20 @@ input:checked+.mini-slider:before{transform:translateX(18px);}
   const p=new URLSearchParams(window.location.search);
   const s=p.get('success'),e=p.get('error');
   if(s) showToast('✅ '+s.replace(/_/g,' '),'success');
-  if(e) showToast('❌ '+e.replace(/_/g,' '),'error');
+  if(e){
+    const errors={
+      BroadcastFailed:"Could not send the broadcast. Please try again and check that the bot is running.",
+      ScanFailed:"Could not scan the group. Please check the bot's permissions and try again.",
+      SyncFailed:"Could not start the sync. Check the group ID and bot permissions, then try again.",
+      AddFailed:"Could not add the item. Please check the details and try again.",
+      DeleteFailed:"Could not delete the item. Please try again.",
+      ResetFailed:"Could not reset the data. Please try again.",
+      RankSpamUpdateFailed:"Could not update rank spam settings. Please try again.",
+      'SyncFailed:InvalidGroupID':"Invalid group ID. Enter a valid group ID and try again.",
+      'SyncFailed:SomeGroupsFailedToQueue':"Some groups could not be queued for sync. Please try again."
+    };
+    showToast('❌ '+(errors[e] || (e.startsWith('SyncFailed:') ? errors.SyncFailed : e.replace(/_/g,' '))),'error');
+  }
   if(s||e){const u=new URL(location.href);u.searchParams.delete('success');u.searchParams.delete('error');history.replaceState({},'',u);}
 })();
 

@@ -952,7 +952,7 @@ class Database:
 
     def add_filter(self, chat_id, trigger, filter_data):
         if not self._check_conn():
-            return
+            return False
         str_id = str(chat_id)
         with self.lock:
             try:
@@ -962,8 +962,14 @@ class Database:
                     (str_id, trigger.lower(), json.dumps(filter_data))
                 )
                 self.conn.commit()
+                return True
             except Exception as e:
                 print(f"Error in add_filter: {e}")
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
+                return False
 
     def remove_filter(self, chat_id, trigger):
         if not self._check_conn():

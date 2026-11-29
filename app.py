@@ -18,6 +18,7 @@ import group_sync
 import telebot.types as tg_types
 import hashlib
 from tictactoe import init_db
+from user_errors import friendly_error
 
 try:
     init_db()
@@ -294,7 +295,7 @@ async def leaderboard_public(request: Request, chat_id: Optional[str] = None, mo
         }
         return templates.TemplateResponse(request=request, name="leaderboard.html", context=context)
     except Exception as e:
-        return HTMLResponse(f"<h1>Error</h1><p>{str(e)}</p>", status_code=500)
+        return HTMLResponse(f"<h1>Could not load leaderboard</h1><p>{html.escape(friendly_error(e))}</p>", status_code=500)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -352,7 +353,7 @@ async def api_stats():
             stats["bot_alive"] = True
         return stats
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": friendly_error(e)}
 
 
 @app.get("/api/logs")
@@ -484,7 +485,8 @@ async def broadcast(
         db.log_event(f"📢 Broadcast sent to {count} {target}")
         return RedirectResponse(url=f"/?success=BroadcastSentTo{count}", status_code=303)
     except Exception as e:
-        return RedirectResponse(url=f"/?error=BroadcastFailed:{str(e).replace(' ','_')}", status_code=303)
+        friendly_error(e)  # Log details without exposing them in the redirect.
+        return RedirectResponse(url="/?error=BroadcastFailed", status_code=303)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -516,7 +518,8 @@ async def scan_group(group_id: str = Form("")):
         db.log_event(f"🔍 Scanned: {chat.title} ({chat_id}) — {member_count} members")
         return RedirectResponse(url=f"/?success=ScanComplete:_{info.replace(' ', '_')}", status_code=303)
     except Exception as e:
-        return RedirectResponse(url=f"/?error=ScanFailed:{str(e).replace(' ','_')}", status_code=303)
+        friendly_error(e)  # Log details without exposing them in the redirect.
+        return RedirectResponse(url="/?error=ScanFailed", status_code=303)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -551,7 +554,7 @@ async def message_action_api(
         db.log_event(f"🔗 Remote {label}: {message_link}")
         return JSONResponse({"ok": True, "action": label})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -589,7 +592,7 @@ async def group_message(
         db.log_event(f"📨 Direct message sent to group {chat_id}")
         return JSONResponse({"ok": True})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -610,7 +613,8 @@ async def sync_data():
     try:
         groups = list(db.get_all_groups().keys())
     except Exception as e:
-        return RedirectResponse(url=f"/?error=SyncFailed:{str(e)[:60].replace(' ','_').replace(':','_')}", status_code=303)
+        friendly_error(e)  # Log details without exposing them in the redirect.
+        return RedirectResponse(url="/?error=SyncFailed", status_code=303)
     queued = 0
     already = 0
     failures = []
@@ -658,7 +662,8 @@ async def manual_add(
             return RedirectResponse(url="/?error=InvalidType", status_code=303)
         return RedirectResponse(url="/?success=AddedManually", status_code=303)
     except Exception as e:
-        return RedirectResponse(url=f"/?error=AddFailed:{str(e).replace(' ','_')}", status_code=303)
+        friendly_error(e)  # Log details without exposing them in the redirect.
+        return RedirectResponse(url="/?error=AddFailed", status_code=303)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -679,7 +684,8 @@ async def delete_entry(
             db.log_event(f"🗑️ Deleted group {id}")
         return RedirectResponse(url="/?success=DeletedSuccessfully", status_code=303)
     except Exception as e:
-        return RedirectResponse(url=f"/?error=DeleteFailed:{str(e).replace(' ','_')}", status_code=303)
+        friendly_error(e)  # Log details without exposing them in the redirect.
+        return RedirectResponse(url="/?error=DeleteFailed", status_code=303)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -693,7 +699,8 @@ async def reset_warnings(user_id: str = Form("")):
         db.log_event(f"🔄 Warnings reset for user {user_id}")
         return RedirectResponse(url="/?success=WarningsReset", status_code=303)
     except Exception as e:
-        return RedirectResponse(url=f"/?error=ResetFailed:{str(e).replace(' ','_')}", status_code=303)
+        friendly_error(e)  # Log details without exposing them in the redirect.
+        return RedirectResponse(url="/?error=ResetFailed", status_code=303)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -810,7 +817,7 @@ async def remote_action(
 
         return JSONResponse({"ok": True, "action": label})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -917,7 +924,7 @@ async def unmute_user_api(chat_id: str = Form(""), user_id: str = Form("")):
         db.log_event(f"🔊 Remotely unmuted user {uid} in group {cid} via dashboard")
         return JSONResponse({"ok": True})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 
 @app.post("/api/unban")
@@ -932,7 +939,7 @@ async def unban_user_api(chat_id: str = Form(""), user_id: str = Form("")):
         db.log_event(f"🕊️ Remotely unbanned user {uid} in group {cid} via dashboard")
         return JSONResponse({"ok": True})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1034,7 +1041,7 @@ async def group_lock(
         else:
             return JSONResponse({"ok": False, "error": "Use lock or unlock"}, status_code=400)
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1050,7 +1057,7 @@ async def edit_group_title(chat_id: str = Form(""), title: str = Form("")):
         db.log_event(f"📝 Group title updated for {chat_id}: {title}")
         return JSONResponse({"ok": True})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 @app.post("/api/edit_group_description")
 async def edit_group_description(chat_id: str = Form(""), description: str = Form("")):
@@ -1061,7 +1068,7 @@ async def edit_group_description(chat_id: str = Form(""), description: str = For
         db.log_event(f"📝 Group description updated for {chat_id}")
         return JSONResponse({"ok": True})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 @app.get("/api/get_group_link")
 async def get_group_link(chat_id: str):
@@ -1072,7 +1079,7 @@ async def get_group_link(chat_id: str):
         link = chat.invite_link or "No public link"
         return JSONResponse({"ok": True, "link": link})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 @app.post("/api/create_group_link")
 async def create_group_link(chat_id: str = Form("")):
@@ -1083,7 +1090,7 @@ async def create_group_link(chat_id: str = Form("")):
         db.log_event(f"🔗 New invite link created for {chat_id}")
         return JSONResponse({"ok": True, "link": link})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1284,7 +1291,7 @@ async def rank_spam_status():
         from chat_activity import get_rank_spam_config
         return JSONResponse(get_rank_spam_config())
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": friendly_error(e)}, status_code=500)
 
 
 @app.post("/api/rank_spam/update")
@@ -1317,7 +1324,8 @@ async def update_rank_spam(
         db.log_event(f"🛡️ Ranking anti-spam updated: {max_v} msgs / {win_v:g}s -> {cd_v//60}min cooldown via dashboard")
         return RedirectResponse(url="/?success=RankSpamUpdated", status_code=303)
     except Exception as e:
-        return RedirectResponse(url=f"/?error=RankSpamUpdateFailed:{str(e).replace(' ','_')}", status_code=303)
+        friendly_error(e)  # Log details without exposing them in the redirect.
+        return RedirectResponse(url="/?error=RankSpamUpdateFailed", status_code=303)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1346,7 +1354,7 @@ async def api_rankings(chat_id: str, mode: str = "overall", limit: int = 10, off
         total_users = db.count_chat_rankings(chat_id, mode=mode, ref_key=ref_key)
         return JSONResponse({"ok": True, "entries": entries, "total": total, "total_users": total_users, "mode": mode})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 
 @app.get("/api/rankings/image")
@@ -1375,7 +1383,7 @@ async def api_rankings_image(chat_id: str, mode: str = "overall"):
             return JSONResponse({"ok": False, "error": "No data to generate image"}, status_code=404)
         return Response(content=img_bytes, media_type="image/png", headers={"Content-Disposition": f'inline; filename="leaderboard_{chat_id}_{mode}.png"'})
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 
 if __name__ == "__main__":

@@ -454,8 +454,8 @@ _COMMANDS = [
         "usage": "/rules", "args": "None", "example": "/rules", "permission": "Members",
     },
     {
-        "name": "addfilter", "cat": "automation", "desc": "Create an auto-reply filter (reply to the trigger message).",
-        "usage": "/addfilter", "args": "None", "example": "/addfilter", "permission": "Admin",
+        "name": "addfilter", "cat": "automation", "desc": "Create an auto-reply by replying to text, photo, GIF, sticker, video, voice, audio, video note, or document.",
+        "usage": "/addfilter <keyword>", "args": "Keyword; reply to the desired response", "example": "/addfilter hello", "permission": "Admin",
     },
     {
         "name": "removefilter", "cat": "automation", "desc": "Delete an auto-reply filter.",
