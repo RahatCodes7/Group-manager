@@ -12,7 +12,8 @@ How it hooks in:
 Configuration (environment):
   No environment setup is required. Defaults are built in:
   MESSAGE_LOG_ENABLED         optional override, default on (0 disables capture)
-  MESSAGE_LOG_RETENTION_DAYS  optional override, default 0 = keep every message
+  MESSAGE_LOG_RETENTION_DAYS  optional override, default 30 = delete older messages
+                              (set 0 to keep everything forever)
   CHAT_ACTIVITY_TIMEZONE      used to format timestamps in exports
 """
 
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 MAX_TEXT_CHARS = 4000        # hard cap per stored message body
 MAX_REPLY_CHARS = 300        # cap for the quoted reply snippet
 PRUNE_INTERVAL = 3600        # seconds between automatic retention sweeps
+DEFAULT_RETENTION_DAYS = 30  # bounded by default (0 = keep forever, opt-in)
 
 # Telegram content types we store (service events such as "user joined" are skipped)
 _LABELS = {
@@ -57,10 +59,18 @@ def message_log_enabled():
 
 
 def _retention_days():
+    """Retention in days.
+
+    Default is 30 days, NOT "keep everything". This table stores every group
+    message and private DM the bot sees, so an unbounded default is a privacy
+    and storage risk on any long-running deployment. Set
+    MESSAGE_LOG_RETENTION_DAYS=0 explicitly to keep everything forever.
+    """
     try:
-        return int(os.getenv("MESSAGE_LOG_RETENTION_DAYS", "0").strip() or "0")
+        raw = os.getenv("MESSAGE_LOG_RETENTION_DAYS", str(DEFAULT_RETENTION_DAYS)).strip()
+        return int(raw or DEFAULT_RETENTION_DAYS)
     except ValueError:
-        return 0  # keep everything unless explicitly configured
+        return DEFAULT_RETENTION_DAYS
 
 
 def _display_name(user_or_chat):

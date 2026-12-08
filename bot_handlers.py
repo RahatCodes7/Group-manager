@@ -11,6 +11,7 @@ from chat_activity import register_chat_handlers, track_group_message
 from message_log import register_message_log
 from filter_media import serialize_filter, send_filter
 from user_errors import friendly_error
+from memory_guard import BoundDict, BoundedDequeMap
 
 try:
     init_db()
@@ -18,6 +19,7 @@ except Exception:
     pass
 
 import logging
+import os
 import time as _time
 import collections
 import html
@@ -28,12 +30,15 @@ import random
 logger = logging.getLogger(__name__)
 
 # ── Rate-limit tracker: {(chat_id, user_id): deque of timestamps} ──
-_msg_timestamps = collections.defaultdict(collections.deque)
+# Bounded: keys are evicted after an hour idle and the map has a hard cap, so
+# a long-running bot does not retain an entry for every user who ever spoke.
+_msg_timestamps = BoundedDequeMap(max_keys=20000, maxlen=32, idle_seconds=3600)
 _SPAM_MAX    = 5    # max messages
 _SPAM_WINDOW = 3.0  # seconds
 
 # ── Keyword alert cooldown: {(chat_id, user_id, keyword): last_alert_timestamp} ──
-_keyword_alert_cooldown = {}
+# 60s cooldown -> anything older than 10 minutes is dead weight.
+_keyword_alert_cooldown = BoundDict(max_keys=20000, ttl=600)
 
 # --- Performance Caches ---
 _ensured_groups = set() # {chat_id}
@@ -100,31 +105,45 @@ def parse_duration(duration_str):
 def detect_promotional_spam(text):
     """
     Detect promotional spam patterns:
-    - High emoji concentration (10+ same emoji)
-    - Emoji + invite links
+    - High emoji concentration (10+ of the same few emoji)
+    - Emoji + Telegram invite links
     Returns: (is_spam, reason)
+
+    IMPORTANT: this only counts real pictographs. The previous pattern also
+    matched U+2000–U+206F (general punctuation: en/em dashes, curly quotes,
+    ellipses, thin spaces). Ten such characters in ordinary prose — very
+    common in English and Bangla writing — were flagged as "emoji flooding",
+    which deleted the message, added a warning and could ban the author.
     """
     if not text:
         return False, ""
 
-    # Count emoji patterns - look for repeated Unicode characters that are typically emojis
-    emoji_pattern = r'[\U0001F300-\U0001F9FF]|[\u2600-\u27BF]|[\u2300-\u23FF]|[\u2000-\u206F]'
-    emojis = re.findall(emoji_pattern, text)
+    # Pictographic emoji only (plus variation selectors / ZWJ so multi-codepoint
+    # emoji like flags and family emoji count as ONE unit, not several).
+    emoji_pattern = re.compile(
+        "(?:[\U0001F1E6-\U0001F1FF]{2})"          # flags (regional indicators)
+        "|(?:[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F900-\U0001F9FF]"
+        "[\U0000FE0F\U0001F3FB-\U0001F3FF]?"      # base + optional VS16 / skin tone
+        "(?:\u200d[\U0001F300-\U0001FAFF\U00002600-\U000027BF]"
+        "[\U0000FE0F\U0001F3FB-\U0001F3FF]?)*)"   # ZWJ sequences
+    )
+    emojis = emoji_pattern.findall(text)
 
-    if len(emojis) == 0:
+    if not emojis:
         return False, ""
 
-    # Check for emoji flooding (10+ emojis)
+    # Emoji flooding: 10+ emoji and dominated by very few distinct ones.
     if len(emojis) >= 10:
-        # Count unique emojis vs total
         unique_ratio = len(set(emojis)) / len(emojis)
-        if unique_ratio < 0.5:  # Less than 50% unique = repetitive
+        if unique_ratio <= 0.4:  # e.g. 10+ of only 1-4 different emojis
             return True, "Emoji flooding detected"
 
-    # Check for emoji + link combo (promotional pattern)
-    has_link = 't.me/' in text.lower() or 'telegram.me/' in text.lower() or 'telegram.dog/' in text.lower()
-    if has_link and len(emojis) >= 5:
-        return True, "Promotional spam detected (emoji + link)"
+    # Emoji + Telegram invite link (promotional pattern)
+    lowered = text.lower()
+    has_invite = ('t.me/' in lowered or 'telegram.me/' in lowered
+                  or 'telegram.dog/' in lowered or 'joinchat' in lowered)
+    if has_invite and len(emojis) >= 5:
+        return True, "Promotional spam detected (emoji + invite link)"
 
     return False, ""
 
@@ -163,10 +182,10 @@ def can_manage_admins(bot, chat_id, user_id):
 
 # ── Purge history (in-memory, per chat) — see /purge /spurge /purgefrom /purgeto ──
 _PURGE_WINDOW = 200
-_purge_history = collections.defaultdict(lambda: collections.deque(maxlen=_PURGE_WINDOW))
-_purge_pending = {}  # {chat_id: {'from_id': int, 'start_is_bot': bool, 'cmd_id': int, 'ts': float}}
-_purge_lock = threading.Lock()
 _PURGE_RANGE_TIMEOUT = 180.0  # seconds to complete a ranged purge
+_purge_history = BoundedDequeMap(max_keys=5000, maxlen=_PURGE_WINDOW, idle_seconds=86400)
+_purge_pending = BoundDict(max_keys=5000, ttl=_PURGE_RANGE_TIMEOUT * 2)  # {chat_id: {...}}
+_purge_lock = threading.Lock()
 
 
 def _purge_track(chat_id, message):
@@ -242,7 +261,7 @@ def _purge_msg(bot, message, silent=False):
     """Core /purge and /spurge logic."""
     if message.chat.type not in ['group', 'supergroup']:
         return
-    if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username):
+    if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id):
         return reply_not_admin(bot, message)
     reply = getattr(message, 'reply_to_message', None)
     if not reply:
@@ -392,8 +411,11 @@ def _warn_punishment(bot, message, chat_id, t_id, name, mode, reason, limit):
         else:
             bot.send_message(chat_id, f"❌ Unknown warn mode '{html.escape(action)}'. Valid: kick, ban, tban TIME, mute, tmute TIME.", parse_mode="HTML")
             return False
+        # Scope the reset to THIS group. `warn_reset_user()` clears warnings in
+        # every chat the user belongs to, so a punishment in group A used to
+        # silently erase warnings earned in groups B and C.
         try:
-            db.warn_reset_user(t_id)
+            db.warn_reset_chat(chat_id, t_id)
         except Exception:
             pass
         bot.send_message(chat_id, f"🔨 User <b>{safe_name}</b> (<code>{t_id}</code>) reached {limit} warnings — <b>{action_text}</b>. Warnings reset.", parse_mode="HTML")
@@ -425,7 +447,7 @@ def _warn_action(bot, message, silent=False, delete_target_message=False):
     """
     if message.chat.type not in ['group', 'supergroup']:
         return
-    if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username):
+    if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id):
         return reply_not_admin(bot, message)
     target = get_target_user(message)
     if not target:
@@ -472,8 +494,31 @@ def _warn_action(bot, message, silent=False, delete_target_message=False):
     bot.reply_to(message, f"⚠️ User <b>{safe_name}</b> (<code>{t_id}</code>) warned{suffix}. Now <b>{count}/{limit}</b>.", parse_mode="HTML", reply_markup=markup)
 
 
-def is_owner(username):
+def is_owner(username, user_id=None):
+    """Owner check.
+
+    Identity is matched by ID first (OWNER_ID env or the `owner_id` config),
+    because Telegram usernames can be released and re-registered by someone
+    else — a recycled handle would otherwise inherit owner rights.
+
+    The username fallback stays for backwards compatibility, but call sites
+    that have the user object should pass `user_id` so the ID path is used.
+    """
     config = db.get_config()
+
+    owner_id = (
+        os.environ.get("OWNER_ID", "").strip()
+        or str(config.get("owner_id", "") or "").strip()
+    )
+    if owner_id:
+        if user_id is None:
+            return False           # configured ID-only: a bare username cannot prove identity
+        try:
+            return str(user_id).strip() == owner_id
+        except Exception:
+            return False
+
+    # Legacy username-only mode (no OWNER_ID configured)
     owner = config.get("owner_username", "")
     if not username or not owner:
         return False
@@ -490,9 +535,9 @@ def is_shadow_admin(user_id):
 
 
 def can_act_on(bot, chat_id, executor_id, executor_username, target_id, target_username):
-    if is_owner(executor_username):
+    if is_owner(executor_username, executor_id):
         return True
-    if is_owner(target_username):
+    if is_owner(target_username, target_id):
         return False
     if is_admin(bot, chat_id, target_id):
         return False
@@ -713,7 +758,7 @@ def _captcha_unmute(bot, chat_id, user_id, call=None):
                 message_id=call.message.message_id,
                 parse_mode="HTML"
             )
-        except:
+        except Exception:
             try:
                 bot.edit_message_text(
                     text=success_text,
@@ -721,7 +766,7 @@ def _captcha_unmute(bot, chat_id, user_id, call=None):
                     message_id=call.message.message_id,
                     parse_mode="HTML"
                 )
-            except:
+            except Exception:
                 pass
         bot.answer_callback_query(call.id, "✅ CAPTCHA passed! You can now chat.", show_alert=True)
 
@@ -738,7 +783,7 @@ def _captcha_unmute(bot, chat_id, user_id, call=None):
             name_html = f"<b>{fname}</b>"
             uname     = html.escape(str(member.username)) if member.username else "No Username"
             username  = f"@{uname}" if member.username else "No Username"
-        except:
+        except Exception:
             name_html = "<b>User</b>"
             username  = "No Username"
         from datetime import datetime
@@ -746,7 +791,7 @@ def _captcha_unmute(bot, chat_id, user_id, call=None):
         try:
             chat_obj   = bot.get_chat(chat_id)
             g_title    = html.escape(str(getattr(chat_obj, 'title', 'Group')))
-        except:
+        except Exception:
             g_title = "Group"
         date_now = datetime.now().strftime("%Y-%m-%d")
         text = (welcome_text
@@ -983,6 +1028,26 @@ def register_handlers(bot):
                 is_bot=member.is_bot,
             )
 
+            # --- GLOBAL BAN CHECK (dashboard "Global Ban" is enforced here) ---
+            # A globally banned user must not be able to (re)join any group the
+            # bot manages. Ban them again and stop before welcome/captcha runs.
+            if db.is_globally_banned(member.id):
+                try:
+                    bot.ban_chat_member(chat_id, member.id)
+                except Exception as e:
+                    logger.error(f"Global-ban re-ban failed for {member.id}: {e}")
+                try:
+                    safe_name = html.escape(str(member.first_name or member.id))
+                    bot.send_message(
+                        chat_id,
+                        f"🚫 <b>{safe_name}</b> (<code>{member.id}</code>) is <b>globally banned</b> and was removed.",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+                db.log_event(f"🚫 Global ban enforced on join: {member.id} in {chat_id}")
+                return
+
             group_data = db.get_group(chat_id)
             
             # --- APPROVAL MODE CHECK ---
@@ -1013,7 +1078,7 @@ def register_handlers(bot):
                                 name = html.escape(ad.user.first_name)
                                 tags.append(f"<a href='tg://user?id={ad.user.id}'>@{ad.user.username}</a>" if ad.user.username else f"<a href='tg://user?id={ad.user.id}'>{name}</a>")
                         admin_mentions = "\n\n🔔 <b>Please Review:</b> " + " ".join(tags) if tags else ""
-                    except:
+                    except Exception:
                         admin_mentions = ""
 
                     try:
@@ -1132,7 +1197,7 @@ def register_handlers(bot):
                 # Ultimate fallback: try sending without HTML parse mode or just text
                 if "429" not in str(e) and "Too Many Requests" not in str(e):
                     try: bot.send_message(chat_id, text)
-                    except: 
+                    except Exception:
                         try: bot.send_message(chat_id, f"Welcome {member.first_name}!")
                         except: pass
         except Exception as e:
@@ -1237,7 +1302,15 @@ def register_handlers(bot):
              chat_member_update.new_chat_member.status in ADMIN_ROLES:
             new_admin = chat_member_update.new_chat_member.user
             try:
-                bot.send_message(new_admin.id, "👋 You've been added as an admin! You can now use admin commands like /admins, /promote, /demote, /kick, /mute, /ban, /filter, /word, /lock, /unlock, /tttset, /groupset, /report, /pin, /slowmode, /antispam, /antilink and more.", disable_web_page_preview=True)
+                # NOTE: only list commands that are actually registered.
+                # /filter, /word, /slowmode and /groupset have no handlers.
+                bot.send_message(
+                    new_admin.id,
+                    "👋 You've been added as an admin! Useful commands: /admins, /promote, "
+                    "/demote, /kick, /mute, /ban, /warn, /purge, /lock, /unlock, /tttset, "
+                    "/report, /pin, /antispam, /antilink, /filters, /rules. Send /help for the full list.",
+                    disable_web_page_preview=True,
+                )
             except Exception:
                 pass
             # Update the group's membership record + register the new admin in PG
@@ -1331,7 +1404,7 @@ def register_handlers(bot):
                 f"❌ Failed: {failed}",
                 parse_mode="HTML"
             )
-        except:
+        except Exception:
             pass
 
     # ── /setgroup ──
@@ -1339,7 +1412,7 @@ def register_handlers(bot):
     def cmd_setgroup(message):
         if message.chat.type != 'private':
             return bot.reply_to(message, "❌ This command only works in private chat.")
-        if not is_owner(message.from_user.username):
+        if not is_owner(message.from_user.username, message.from_user.id):
             return bot.reply_to(message, "❌ Only the bot owner can use this command.")
         parts = message.text.split(None, 1)
         if len(parts) < 2:
@@ -1428,7 +1501,6 @@ def register_handlers(bot):
             target_user = target
 
         user_data = db.get_user(target_user.id)
-        warnings = user_data.get("warnings", 0) if user_data else 0
         role = "Member"
         status_text = "N/A"
 
@@ -1446,15 +1518,29 @@ def register_handlers(bot):
             except Exception:
                 pass
 
-        if is_owner(getattr(target_user, 'username', None)):
+        if is_owner(getattr(target_user, 'username', None), getattr(target_user, 'id', None)):
             role = "⭐ Global Owner"
 
+        # Warning count is per-group and the limit is configurable — it used to
+        # be hardcoded "/3" while showing a cross-group total.
+        warn_line = ""
+        if message.chat.type in ['group', 'supergroup']:
+            try:
+                _g = db.get_group(message.chat.id) or {}
+                _limit = int(_g.get("max_warnings", 3) or 3)
+                _warn_time = int(_g.get("warn_time", 0) or 0)
+                db.warn_expire(message.chat.id, target_user.id, _warn_time)
+                _here = len(db.warn_list(message.chat.id, target_user.id))
+                warn_line = f"<b>⚠️ Warnings (this group):</b> {_here}/{_limit}\n"
+            except Exception:
+                warn_line = ""
+        safe_name_info = html.escape(str(target_user.first_name or "User"))
         text = (f"<b>👤 User Intelligence</b>\n\n"
-                f"<b>📛 Name:</b> {target_user.first_name}\n"
+                f"<b>📛 Name:</b> {safe_name_info}\n"
                 f"<b>🆔 ID:</b> <code>{target_user.id}</code>\n"
                 f"<b>🎭 Role:</b> {role}\n"
-                f"<b>🌐 Username:</b> {status_text}\n"
-                f"<b>⚠️ Warnings:</b> {warnings}/3\n"
+                f"<b>🌐 Username:</b> {html.escape(str(status_text))}\n"
+                f"{warn_line}"
                 f"<b>📅 First Seen:</b> {'Recorded' if user_data else 'New Arrival'}")
         bot.reply_to(message, text, parse_mode="HTML")
 
@@ -1476,11 +1562,24 @@ def register_handlers(bot):
             bot.reply_to(message, f"❌ Couldn't fetch admin list: {friendly_error(e)}")
 
     # ── /ban ──
+    def _moderation_reason(message, default="Banned by admin"):
+        """Best-effort reason: the text after `/cmd [user]` minus the target token.
+
+        `/ban 12345 spam links` -> "spam links"; `/ban 12345` -> default.
+        """
+        text = (getattr(message, 'text', '') or '').strip()
+        if not text:
+            return default
+        parts = text.split()
+        rest = [p for p in parts[1:] if not p.lstrip('@').isdigit() and not p.startswith('@')]
+        reason = " ".join(rest).strip()
+        return reason[:200] if reason else default
+
     @bot.message_handler(commands=['ban'])
     def cmd_ban(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         target = get_target_user(message)
         if not target:
             return bot.reply_to(message, "❌ Reply to a user or provide their ID/@username to ban.")
@@ -1492,6 +1591,15 @@ def register_handlers(bot):
             return bot.reply_to(message, "⚠️ Cannot perform this action on this user (Admin/Owner protection).")
         try:
             bot.ban_chat_member(message.chat.id, t_id)
+            # Persist the ban. Without this /banlist was always empty after a
+            # /ban, and an older temp-ban row could later expire and silently
+            # auto-unban a user the admin had permanently banned.
+            db.ban_user(
+                message.chat.id, t_id,
+                duration_seconds=None,          # permanent (unban_at = NULL)
+                reason=_moderation_reason(message),
+                banned_by=message.from_user.id,
+            )
             db.log_event(f"Admin {message.from_user.id} banned {t_id} in {message.chat.id}")
             markup = InlineKeyboardMarkup()
             markup.add(InlineKeyboardButton("Click to unban", callback_data=f"unban_{t_id}"))
@@ -1504,7 +1612,7 @@ def register_handlers(bot):
     def cmd_kick(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         target = get_target_user(message)
         if not target:
             return bot.reply_to(message, "❌ Reply to a user or provide their ID/@username to kick.")
@@ -1517,6 +1625,8 @@ def register_handlers(bot):
         try:
             bot.ban_chat_member(message.chat.id, t_id)
             bot.unban_chat_member(message.chat.id, t_id)
+            # Not a ban: clear any leftover row so /banlist stays truthful.
+            db.unban_user(message.chat.id, t_id)
             bot.reply_to(message, format_alert_message("msg_after_kick", "Booted 👢 User <b>{name}</b> (<code>{id}</code>) has been <b>kicked</b>.", target), parse_mode="HTML")
         except Exception as e:
             bot.reply_to(message, f"❌ Kick failed: {friendly_error(e)}")
@@ -1526,7 +1636,7 @@ def register_handlers(bot):
     def cmd_mute(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         target = get_target_user(message)
         if not target:
             return bot.reply_to(message, "❌ Reply to a user or provide their ID/@username.")
@@ -1541,6 +1651,13 @@ def register_handlers(bot):
             )
             markup = InlineKeyboardMarkup()
             markup.add(InlineKeyboardButton("Click to unmute", callback_data=f"unmute_{t_id}"))
+            # Persist the mute: /mutelist, /info and the dashboard all read from
+            # user_mutes, and previously only /tmute ever wrote to it.
+            db.mute_user(
+                message.chat.id, t_id,
+                duration_seconds=None, reason="Muted by admin",
+                muted_by=message.from_user.id,
+            )
             bot.reply_to(message, format_alert_message("msg_after_mute", "🔇 User <b>{name}</b> (<code>{id}</code>) has been <b>muted</b>.", target), parse_mode="HTML", reply_markup=markup)
         except Exception as e:
             bot.reply_to(message, f"❌ Could not complete the action. {friendly_error(e)}")
@@ -1550,7 +1667,7 @@ def register_handlers(bot):
     def cmd_s_ban(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_shadow_admin(message.from_user.id) and not is_owner(message.from_user.username):
+        if not is_shadow_admin(message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id):
             return
         target = get_target_user(message)
         if not target:
@@ -1569,7 +1686,7 @@ def register_handlers(bot):
     def cmd_s_kick(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_shadow_admin(message.from_user.id) and not is_owner(message.from_user.username):
+        if not is_shadow_admin(message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id):
             return
         target = get_target_user(message)
         if not target:
@@ -1590,7 +1707,7 @@ def register_handlers(bot):
     def cmd_s_mute(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_shadow_admin(message.from_user.id) and not is_owner(message.from_user.username):
+        if not is_shadow_admin(message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id):
             return
         target = get_target_user(message)
         if not target:
@@ -1613,7 +1730,7 @@ def register_handlers(bot):
     def cmd_unmute(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         target = get_target_user(message)
         if not target:
             return bot.reply_to(message, "❌ Reply to a user or provide their ID/@username.")
@@ -1629,6 +1746,9 @@ def register_handlers(bot):
                     can_send_other_messages=True, can_add_web_page_previews=True,
                 )
             )
+            # Clear the persisted row, otherwise /mutelist (and any auto-unmute
+            # sweep) keeps acting on a mute that no longer exists.
+            db.unmute_user(message.chat.id, t_id)
             name = getattr(target, 'first_name', str(t_id))
             bot.reply_to(message, f"🔊 User <b>{name}</b> (<code>{t_id}</code>) has been <b>unmuted</b>.", parse_mode="HTML")
         except Exception as e:
@@ -1639,21 +1759,59 @@ def register_handlers(bot):
     def cmd_unban(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
 
         target = get_target_user(message)
         if not target:
             return bot.reply_to(message, "❌ <b>Identify User:</b> Reply to their message, type their 🆔, or Use their 👤 @username (if seen before).", parse_mode="HTML")
 
         t_id = target.id
+        name = getattr(target, 'first_name', str(t_id)) or str(t_id)
+
+        # ── Pre-check ───────────────────────────────────────────────────
+        # `bot.unban_chat_member` is a no-op for a user who is not banned, and
+        # the old code reported "has been unbanned" unconditionally. That is
+        # the confusing behaviour users hit: unbanning an already-unbanned
+        # user looked like a real state change.
+        had_row = db.is_user_banned(message.chat.id, t_id)
+        status = None
+        try:
+            member = bot.get_chat_member(message.chat.id, t_id)
+            status = getattr(member, 'status', None)
+        except Exception:
+            status = None  # unknown -> fall back to the API call
+
+        if status not in (None, 'kicked', 'banned') and not had_row:
+            # Telegram says "member"/"administrator"/"creator"/"restricted" and
+            # we have no recorded ban: nothing to lift.
+            try:
+                bot.unban_chat_member(message.chat.id, t_id, only_if_banned=True)
+            except Exception:
+                pass  # benign: not banned
+            db.unban_user(message.chat.id, t_id)   # clean up any stale row
+            return bot.reply_to(
+                message,
+                f"ℹ️ <b>{name}</b> (<code>{t_id}</code>) is <b>not banned</b> — "
+                f"nothing to unban.",
+                parse_mode="HTML",
+            )
+
         try:
             bot.unban_chat_member(message.chat.id, t_id, only_if_banned=True)
             db.unban_user(message.chat.id, t_id)
             db.log_event(f"Admin {message.from_user.id} unbanned {t_id} in {message.chat.id}")
-            # Try to get a name for better feedback
-            name = getattr(target, 'first_name', str(t_id))
             bot.reply_to(message, f"🕊️ User <b>{name}</b> (<code>{t_id}</code>) has been <b>unbanned</b>.", parse_mode="HTML")
         except Exception as e:
+            msg = str(e).lower()
+            if 'user is not banned' in msg or 'participant_id_invalid' in msg:
+                # Race: another admin unbanned them between our check and the call.
+                db.unban_user(message.chat.id, t_id)
+                return bot.reply_to(
+                    message,
+                    f"ℹ️ <b>{name}</b> (<code>{t_id}</code>) is <b>not banned</b> — "
+                    f"nothing to unban.",
+                    parse_mode="HTML",
+                )
             bot.reply_to(message, f"❌ <b>Unban failed:</b> {friendly_error(e)}", parse_mode="HTML")
 
     # ── /tmute — TIME-BASED MUTE ──
@@ -1661,7 +1819,7 @@ def register_handlers(bot):
     def cmd_tmute(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
 
         parts = message.text.split()
         is_reply = message.reply_to_message is not None
@@ -1740,7 +1898,7 @@ def register_handlers(bot):
     def cmd_tban(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
 
         parts = message.text.split()
         is_reply = message.reply_to_message is not None
@@ -1816,7 +1974,7 @@ def register_handlers(bot):
     def cmd_mutelist(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
 
         mutes = db.get_mutes(message.chat.id)
         if not mutes:
@@ -1836,18 +1994,28 @@ def register_handlers(bot):
     def cmd_banlist(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
 
         bans = db.get_bans(message.chat.id)
         if not bans:
             return bot.reply_to(message, "✅ No active bans in this group.")
 
-        text = "⛔ <b>Active Bans:</b>\n\n"
+        text = f"⛔ <b>Active Bans</b> ({len(bans)}):\n\n"
         for b in bans[:10]:  # Show first 10
             user_id = b.get('user_id')
-            unban_time = b.get('unban_at', 'Permanent')
-            reason = b.get('reason', 'No reason')
-            text += f"👤 <code>{user_id}</code> - {reason}\n   Until: {unban_time}\n"
+            unban_time = b.get('unban_at') or 'Permanent'
+            reason = b.get('reason') or 'No reason'
+            # Resolve a display name when the bot has seen the user before.
+            try:
+                u = db.get_user(user_id) or {}
+                label = html.escape(str(u.get('first_name') or u.get('username') or user_id))
+            except Exception:
+                label = str(user_id)
+            text += f"👤 <b>{label}</b> (<code>{user_id}</code>)\n"
+            text += f"   📝 {html.escape(str(reason))}\n"
+            text += f"   ⏳ Until: {unban_time}\n\n"
+        if len(bans) > 10:
+            text += f"<i>…and {len(bans) - 10} more.</i>"
 
         bot.reply_to(message, text, parse_mode="HTML")
 
@@ -1869,7 +2037,7 @@ def register_handlers(bot):
     def cmd_removewarn(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         target = get_target_user(message)
         if not target:
             return bot.reply_to(message, "Reply to a user or provide their ID/@username to remove warning.")
@@ -1885,8 +2053,10 @@ def register_handlers(bot):
         limit = int(group.get("max_warnings", 3) or 3)
         warn_time = int(group.get("warn_time", 0) or 0)
         if cmd in ('resetwarn', 'clearwarn', 'resetwarnings'):
-            db.warn_reset_user(t_id)
-            bot.reply_to(message, f"All warnings for <b>{safe_name}</b> (<code>{t_id}</code>) have been <b>cleared</b> (0/{limit}).", parse_mode="HTML")
+            # Group-scoped: /resetwarn in one group must not erase the user's
+            # warnings in other groups (that stays a dashboard-only action).
+            db.warn_reset_chat(chat_id, t_id)
+            bot.reply_to(message, f"All warnings for <b>{safe_name}</b> (<code>{t_id}</code>) have been <b>cleared</b> in this group (0/{limit}).", parse_mode="HTML")
             db.log_event(f"Admin {message.from_user.id} cleared warnings for {t_id} in {chat_id}")
         else:
             db.warn_expire(chat_id, t_id, warn_time)
@@ -1902,7 +2072,7 @@ def register_handlers(bot):
     def cmd_warnings(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         group = db.get_group(message.chat.id) or {}
         limit = int(group.get("max_warnings", 3) or 3)
         mode = str(group.get("warn_mode") or "ban").strip().lower() or "ban"
@@ -1919,7 +2089,7 @@ def register_handlers(bot):
     def cmd_setwarnlimit(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = (message.text or "").split(None, 1)
         val = parts[1].strip() if len(parts) > 1 else ""
         try:
@@ -1936,7 +2106,7 @@ def register_handlers(bot):
     def cmd_setwarnmode(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         raw = (message.text or "").split()
         if len(raw) < 2:
             return bot.reply_to(message, "Usage: <code>/setwarnmode kick|ban|mute|tban TIME|tmute TIME</code>\nExamples: <code>/setwarnmode kick</code> • <code>/setwarnmode tmute 1w</code>", parse_mode="HTML")
@@ -1964,7 +2134,7 @@ def register_handlers(bot):
     def cmd_setwarntime(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = (message.text or "").split()
         arg = parts[1].lower() if len(parts) > 1 else ""
         if arg in ("off", "none", "disable", "0"):
@@ -1984,7 +2154,7 @@ def register_handlers(bot):
     def cmd_warns(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         target = get_target_user(message)
         if not target:
             return bot.reply_to(message, "❌ Reply to a user or provide their ID/@username.")
@@ -2022,7 +2192,7 @@ def register_handlers(bot):
             return bot.answer_callback_query(call.id, "Invalid data")
         if int(call.message.chat.id) != int(chat_id):
             return bot.answer_callback_query(call.id, "Not allowed for this group")
-        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username):
+        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username, call.from_user.id):
             return reply_not_admin(bot, call)
         group = db.get_group(chat_id) or {}
         limit = int(group.get("max_warnings", 3) or 3)
@@ -2057,7 +2227,7 @@ def register_handlers(bot):
     def cmd_keywordalert(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         group = db.get_group(message.chat.id)
         is_on = bool(group.get("keyword_alert", 0))
         words = group.get("keyword_alert_words", "@admin,admin,help,support") or "@admin,admin,help,support"
@@ -2069,7 +2239,7 @@ def register_handlers(bot):
     def cmd_setkeywords(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) < 2 or not parts[1].strip():
             return bot.reply_to(message, "Usage: <code>/setkeywords word1,word2,word3</code>\nExample: <code>/setkeywords @admin,help,urgent</code>", parse_mode="HTML")
@@ -2090,11 +2260,11 @@ def register_handlers(bot):
         try:
             _, action, chat_id = call.data.split(":", 2)
             chat_id = int(chat_id)
-        except:
+        except Exception:
             return bot.answer_callback_query(call.id, "Invalid data")
         if int(call.message.chat.id) != int(chat_id):
             return bot.answer_callback_query(call.id, "Not allowed for this group")
-        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username):
+        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username, call.from_user.id):
             return reply_not_admin(bot, call)
         new_status = 1 if action == "on" else 0
         db.update_group_setting(chat_id, "keyword_alert", new_status)
@@ -2104,7 +2274,7 @@ def register_handlers(bot):
         text = f"🚨 <b>Keyword Alert</b>\n\nStatus: {'✅ ON' if is_on else '❌ OFF'}\nKeywords: <code>{html.escape(str(words))}</code>\n\nUse <code>/setkeywords word1,word2,word3</code> to set keywords."
         try:
             bot.edit_message_text(text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=markup, parse_mode="HTML")
-        except:
+        except Exception:
             pass
         bot.answer_callback_query(call.id, f"Keyword Alert {'Enabled' if is_on else 'Disabled'}")
 
@@ -2113,7 +2283,7 @@ def register_handlers(bot):
     def cmd_del(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         if not message.reply_to_message:
             return bot.reply_to(message, "Reply to a message to delete it.")
         try:
@@ -2136,7 +2306,7 @@ def register_handlers(bot):
     def cmd_purgefrom(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         reply = getattr(message, 'reply_to_message', None)
         if not reply:
             return bot.reply_to(message, "❌ Reply to the oldest message you want to purge from.")
@@ -2150,7 +2320,7 @@ def register_handlers(bot):
     def cmd_purgeto(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         reply = getattr(message, 'reply_to_message', None)
         if not reply:
             return bot.reply_to(message, "❌ Reply to the newest message you want to purge to.")
@@ -2184,7 +2354,7 @@ def register_handlers(bot):
         # holding the "Manage Administrators" right (can_promote_members) may
         # appoint admins — any other admin is rejected here, before the bot
         # performs the promotion.
-        is_owner_user = is_owner(message.from_user.username)
+        is_owner_user = is_owner(message.from_user.username, message.from_user.id)
         if not is_owner_user:
             if not can_manage_admins(bot, message.chat.id, message.from_user.id):
                 if is_admin(bot, message.chat.id, message.from_user.id):
@@ -2228,7 +2398,7 @@ def register_handlers(bot):
             return
         # Executor-side gate (fail closed): only the bot owner or an admin
         # holding the "Manage Administrators" right may demote admins.
-        is_owner_user = is_owner(message.from_user.username)
+        is_owner_user = is_owner(message.from_user.username, message.from_user.id)
         if not is_owner_user:
             if not can_manage_admins(bot, message.chat.id, message.from_user.id):
                 if is_admin(bot, message.chat.id, message.from_user.id):
@@ -2239,7 +2409,7 @@ def register_handlers(bot):
             return bot.reply_to(message, "❌ Reply to a user or provide their ID/@username.")
         t_id = target.id
         # Target-side protection: the bot owner and the group creator can never be demoted.
-        if is_owner(getattr(target, 'username', None)):
+        if is_owner(getattr(target, 'username', None), getattr(target, 'id', None)):
             return bot.reply_to(message, "⚠️ Cannot demote the bot owner.")
         target_member = None
         try:
@@ -2265,7 +2435,7 @@ def register_handlers(bot):
     def cmd_pin(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         if not message.reply_to_message:
             return bot.reply_to(message, "Reply to a message to pin it.")
         try:
@@ -2279,7 +2449,7 @@ def register_handlers(bot):
     def cmd_unpin(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         try:
             bot.unpin_all_chat_messages(message.chat.id)
             bot.reply_to(message, "📌 All messages unpinned!")
@@ -2302,7 +2472,7 @@ def register_handlers(bot):
     def cmd_reports(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = (message.text or "").split(None, 1)
         arg = parts[1].strip().lower() if len(parts) > 1 else ""
         toggles = {
@@ -2330,7 +2500,7 @@ def register_handlers(bot):
     def cmd_setwelcome(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
 
         # ── Reply-based method ──
         if message.reply_to_message:
@@ -2411,7 +2581,7 @@ def register_handlers(bot):
     def cmd_setleave(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
 
         # ── Reply method for photos/GIFs/text ──
         if message.reply_to_message:
@@ -2475,7 +2645,7 @@ def register_handlers(bot):
     @bot.message_handler(commands=['captchamutetime'])
     def cmd_captchamutetime(message):
         if message.chat.type not in ['group', 'supergroup']: return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split()
         if len(parts) > 1:
             val = parts[1].lower()
@@ -2499,7 +2669,7 @@ def register_handlers(bot):
     @bot.message_handler(commands=['captchakicktime'])
     def cmd_captchakicktime(message):
         if message.chat.type not in ['group', 'supergroup']: return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split()
         if len(parts) > 1:
             val = parts[1].lower()
@@ -2523,7 +2693,7 @@ def register_handlers(bot):
     @bot.message_handler(commands=['captcha'])
     def cmd_captcha(message):
         if message.chat.type not in ['group', 'supergroup']: return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split()
         if len(parts) > 1:
             val = parts[1].lower() in ('yes', 'on', 'true', '1')
@@ -2536,7 +2706,7 @@ def register_handlers(bot):
     @bot.message_handler(commands=['setcaptchatext'])
     def cmd_setcaptchatext(message):
         if message.chat.type not in ['group', 'supergroup']: return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) > 1:
             db.update_group_setting(message.chat.id, "captcha_text", parts[1])
@@ -2549,7 +2719,7 @@ def register_handlers(bot):
     @bot.message_handler(commands=['resetcaptchatext'])
     def cmd_resetcaptchatext(message):
         if message.chat.type not in ['group', 'supergroup']: return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         db.update_group_setting(message.chat.id, "captcha_text", "Click to prove you are human")
         bot.reply_to(message, "✅ CAPTCHA text reset to default.")
 
@@ -2567,7 +2737,7 @@ def register_handlers(bot):
     def cmd_addfilter(message):
         if message.chat.type not in ['group', 'supergroup']:
             return bot.reply_to(message, "⚠️ Filters can only be added in a group. Please use this command in your group.")
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username):
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id):
             return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) < 2 or not parts[1].strip():
@@ -2600,7 +2770,7 @@ def register_handlers(bot):
     def cmd_removefilter(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) < 2:
             return bot.reply_to(message, "⚠️ Missing filter keyword. Use /removefilter <keyword> (example: /removefilter hello).")
@@ -2666,7 +2836,7 @@ def register_handlers(bot):
     def cmd_lock(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         args = message.text.split()
         if len(args) == 1:
             # No args: show panel or do general lock (old behavior) — show panel
@@ -2695,7 +2865,7 @@ def register_handlers(bot):
     def cmd_unlock(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         args = message.text.split()
         if len(args) == 1:
             # No args: general unlock
@@ -2750,11 +2920,11 @@ def register_handlers(bot):
         try:
             _, typ, chat_id = call.data.split(":", 2)
             chat_id = int(chat_id)
-        except:
+        except Exception:
             return bot.answer_callback_query(call.id, "Invalid data")
         if int(call.message.chat.id) != int(chat_id):
             return bot.answer_callback_query(call.id, "Not allowed for this group")
-        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username):
+        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username, call.from_user.id):
             return reply_not_admin(bot, call)
         group = db.get_group(chat_id)
         if typ == "all":
@@ -2762,7 +2932,7 @@ def register_handlers(bot):
                 _set_lock(chat_id, k, True)
             try:
                 bot.set_chat_permissions(chat_id, telebot.types.ChatPermissions(can_send_messages=False))
-            except:
+            except Exception:
                 pass
             bot.answer_callback_query(call.id, "All locked")
         elif typ == "chat_off":
@@ -2771,7 +2941,7 @@ def register_handlers(bot):
             if not current:
                 try:
                     bot.set_chat_permissions(chat_id, telebot.types.ChatPermissions(can_send_messages=False))
-                except:
+                except Exception:
                     pass
                 for k in ["lock_sticker","lock_animation","lock_media","lock_url","lock_forward","lock_inline","lock_poll","lock_game"]:
                     _set_lock(chat_id, k, True)
@@ -2779,7 +2949,7 @@ def register_handlers(bot):
             else:
                 try:
                     bot.set_chat_permissions(chat_id, telebot.types.ChatPermissions(can_send_messages=True, can_send_media_messages=True, can_send_other_messages=True, can_add_web_page_previews=True))
-                except:
+                except Exception:
                     pass
                 bot.answer_callback_query(call.id, "🔓 Chat On — Chat restored")
         elif typ == "unlockall":
@@ -2787,7 +2957,7 @@ def register_handlers(bot):
                 _set_lock(chat_id, k, False)
             try:
                 bot.set_chat_permissions(chat_id, telebot.types.ChatPermissions(can_send_messages=True, can_send_media_messages=True, can_send_other_messages=True, can_add_web_page_previews=True))
-            except:
+            except Exception:
                 pass
             bot.answer_callback_query(call.id, "All unlocked")
         else:
@@ -2810,7 +2980,7 @@ def register_handlers(bot):
         text = "🔒 <b>Locks Status</b>\n\n" + "\n".join(lines) + "\n\nTap a button to toggle."
         try:
             bot.edit_message_text(text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=markup, parse_mode="HTML")
-        except:
+        except Exception:
             pass
 
     # ── /promote ──
@@ -2851,7 +3021,7 @@ def register_handlers(bot):
     def cmd_link(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         try:
             invite_link = bot.export_chat_invite_link(message.chat.id)
             bot.reply_to(message, f"🔗 <b>Invite Link:</b>\n{invite_link}", parse_mode="HTML")
@@ -2863,7 +3033,7 @@ def register_handlers(bot):
     def cmd_addbadword(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) > 1:
             word = parts[1].strip().lower()
@@ -2881,7 +3051,7 @@ def register_handlers(bot):
     def cmd_delbadword(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) > 1:
             word = parts[1].strip().lower()
@@ -2901,7 +3071,7 @@ def register_handlers(bot):
     def cmd_approve(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         group = db.get_group(message.chat.id)
         current = group.get("approve_mode", False) if group else False
         status = "🟢 <b>ACTIVE</b>" if current else "🔴 <b>INACTIVE</b>"
@@ -2920,7 +3090,7 @@ def register_handlers(bot):
     def cmd_antispam(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         group = db.get_group(message.chat.id)
         current = group.get("antispam", False) if group else False
         status = "🟢 <b>ACTIVE</b>" if current else "🔴 <b>INACTIVE</b>"
@@ -2944,7 +3114,7 @@ def register_handlers(bot):
             bot.answer_callback_query(call.id, "❌ Invalid data")
             return
 
-        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username): return reply_not_admin(bot, call)
+        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username, call.from_user.id): return reply_not_admin(bot, call)
 
         new_status = 1 if action == "on" else 0
         db.update_group_setting(chat_id, "antispam", new_status)
@@ -2971,7 +3141,7 @@ def register_handlers(bot):
     def cmd_antilink(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         group = db.get_group(message.chat.id)
         current = group.get("antispam_auto_delete_links", False) if group else False
         status = "🟢 <b>ACTIVE</b>" if current else "🔴 <b>INACTIVE</b>"
@@ -2994,7 +3164,7 @@ def register_handlers(bot):
             bot.answer_callback_query(call.id, "❌ Invalid data")
             return
 
-        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username): return reply_not_admin(bot, call)
+        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username, call.from_user.id): return reply_not_admin(bot, call)
 
         new_status = (action == "on")
         db.update_group_setting(chat_id, "antispam_auto_delete_links", 1 if new_status else 0)
@@ -3025,7 +3195,7 @@ def register_handlers(bot):
             bot.answer_callback_query(call.id, "❌ Invalid data")
             return
 
-        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username): return reply_not_admin(bot, call)
+        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username, call.from_user.id): return reply_not_admin(bot, call)
 
         new_status = (action == "on")
         db.update_group_setting(chat_id, "approve_mode", new_status)
@@ -3057,7 +3227,7 @@ def register_handlers(bot):
             bot.answer_callback_query(call.id, "❌ Invalid data")
             return
 
-        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username): return reply_not_admin(bot, call)
+        if not is_admin(bot, chat_id, call.from_user.id) and not is_owner(call.from_user.username, call.from_user.id): return reply_not_admin(bot, call)
 
         if action == "approve_user":
             db.approve_user(chat_id, target_user_id, approved_by=call.from_user.first_name)
@@ -3114,7 +3284,7 @@ def register_handlers(bot):
     def cmd_settitle(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) > 1:
             try:
@@ -3130,7 +3300,7 @@ def register_handlers(bot):
     def cmd_setdesc(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) > 1:
             try:
@@ -3146,7 +3316,7 @@ def register_handlers(bot):
     def cmd_send_msg(message):
         if message.chat.type not in ['group', 'supergroup']:
             return
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username): return reply_not_admin(bot, message)
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id): return reply_not_admin(bot, message)
         parts = message.text.split(None, 1)
         if len(parts) < 2:
             return bot.reply_to(message, "⚠️ Missing message. Use /send <message>.")
@@ -3240,14 +3410,41 @@ def register_handlers(bot):
     # ── Callback Query Handlers ──
     @bot.callback_query_handler(func=lambda call: call.data.startswith('unban_') or call.data.startswith('unmute_'))
     def handle_unban_unmute(call):
-        if not is_admin(bot, call.message.chat.id, call.from_user.id) and not is_owner(call.from_user.username): return reply_not_admin(bot, call)
+        if not is_admin(bot, call.message.chat.id, call.from_user.id) and not is_owner(call.from_user.username, call.from_user.id): return reply_not_admin(bot, call)
         
         action, target_id = call.data.split('_', 1)
         try:
             target_id = int(target_id)
             if action == 'unban':
-                bot.unban_chat_member(call.message.chat.id, target_id)
+                # Was missing db.unban_user(): the row survived, the sweeper
+                # later "auto-unbanned" the same user again and posted a second
+                # (duplicate) Auto-Unban message.
+                had_row = db.is_user_banned(call.message.chat.id, target_id)
+                status = None
+                try:
+                    member = bot.get_chat_member(call.message.chat.id, target_id)
+                    status = getattr(member, 'status', None)
+                except Exception:
+                    status = None
+                if status not in (None, 'kicked', 'banned') and not had_row:
+                    db.unban_user(call.message.chat.id, target_id)  # clean stale row
+                    bot.answer_callback_query(
+                        call.id, "ℹ️ That user is not banned — nothing to unban.",
+                        show_alert=True,
+                    )
+                    # Drop the now-useless button so it cannot be clicked twice.
+                    try:
+                        bot.edit_message_reply_markup(
+                            call.message.chat.id, call.message.message_id, reply_markup=None
+                        )
+                    except Exception:
+                        pass
+                    return
+                bot.unban_chat_member(call.message.chat.id, target_id, only_if_banned=True)
+                db.unban_user(call.message.chat.id, target_id)
+                db.log_event(f"Admin {call.from_user.id} unbanned {target_id} in {call.message.chat.id} (button)")
                 bot.answer_callback_query(call.id, "✅ User unbanned.", show_alert=True)
+                # Remove the button so a second click cannot re-report success.
                 bot.edit_message_text(f"{call.message.text}\n\n✅ User was unbanned by {call.from_user.first_name}", chat_id=call.message.chat.id, message_id=call.message.message_id)
             elif action == 'unmute':
                 bot.restrict_chat_member(
@@ -3259,6 +3456,8 @@ def register_handlers(bot):
                         can_add_web_page_previews=True
                     )
                 )
+                db.unmute_user(call.message.chat.id, target_id)   # clear persisted mute
+                db.log_event(f"Admin {call.from_user.id} unmuted {target_id} in {call.message.chat.id} (button)")
                 bot.answer_callback_query(call.id, "✅ User unmuted.", show_alert=True)
                 bot.edit_message_text(f"{call.message.text}\n\n✅ User was unmuted by {call.from_user.first_name}", chat_id=call.message.chat.id, message_id=call.message.message_id)
         except Exception as e:
@@ -3336,7 +3535,7 @@ def register_handlers(bot):
                         reply_markup=markup,
                         parse_mode="HTML"
                     )
-                except:
+                except Exception:
                     try:
                         bot.edit_message_text(
                             text=(
@@ -3349,7 +3548,7 @@ def register_handlers(bot):
                             reply_markup=markup,
                             parse_mode="HTML"
                         )
-                    except:
+                    except Exception:
                         pass
                 bot.answer_callback_query(call.id, "✅ Correct! Now accept the rules.", show_alert=False)
             else:
@@ -3384,7 +3583,7 @@ def register_handlers(bot):
                                                    call.data.startswith('captcha_kick_toggle:') or
                                                    call.data.startswith('captcha_refresh:'))
     def handle_captcha_settings(call):
-        if not is_admin(bot, call.message.chat.id, call.from_user.id) and not is_owner(call.from_user.username): return reply_not_admin(bot, call)
+        if not is_admin(bot, call.message.chat.id, call.from_user.id) and not is_owner(call.from_user.username, call.from_user.id): return reply_not_admin(bot, call)
 
         parts = call.data.split(":")
         action = parts[0]
@@ -3457,7 +3656,7 @@ def register_handlers(bot):
 
     @bot.message_handler(commands=['tttset'])
     def cmd_tttset(message):
-        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username):
+        if not is_admin(bot, message.chat.id, message.from_user.id) and not is_owner(message.from_user.username, message.from_user.id):
             return reply_not_admin(bot, message)
         current = db.get_group(message.chat.id).get("tictactoe", 0)
         new_status = 0 if current else 1
@@ -3577,7 +3776,7 @@ def register_handlers(bot):
             logger.error(f"TTT callback error: {e}")
             try:
                 bot.answer_callback_query(call.id, "Error processing move.")
-            except:
+            except Exception:
                 pass
 
     # ── CATCH-ALL: rate-limit spam + link spam + bad words + filters ──
@@ -3591,6 +3790,32 @@ def register_handlers(bot):
 
         # ── PURGE TRACKING (history used by /purge family) ──
         _purge_track(message.chat.id, message)
+
+        # ── GLOBAL BAN ENFORCEMENT (dashboard "Global Ban") ──
+        # Previously global_bans was write-only: nothing ever read it, so the
+        # dashboard's "global banned across all tracked groups" label was a lie.
+        # Banned users are now removed on sight in any group the bot manages.
+        try:
+            if db.is_globally_banned(message.from_user.id):
+                try:
+                    bot.delete_message(message.chat.id, message.message_id)
+                except Exception:
+                    pass
+                try:
+                    bot.ban_chat_member(message.chat.id, message.from_user.id)
+                    bot.send_message(
+                        message.chat.id,
+                        f"🚫 <b>{html.escape(str(message.from_user.first_name or message.from_user.id))}</b> "
+                        f"(<code>{message.from_user.id}</code>) is <b>globally banned</b> and has been removed.",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+                db.log_event(f"🚫 Global ban enforced on message: {message.from_user.id} in {message.chat.id}")
+                return
+        except Exception as e:
+            logger.error(f"Global ban check failed: {e}")
+
 
         # ── TRACKING SYSTEM (MODERATION MONITORING) ──
         try:
@@ -3651,7 +3876,7 @@ def register_handlers(bot):
             group = {"antispam": False, "bad_words": [], "filters": {}}
 
         user_is_admin = is_admin(bot, message.chat.id, message.from_user.id)
-        user_is_owner = is_owner(message.from_user.username)
+        user_is_owner = is_owner(message.from_user.username, message.from_user.id)
 
         # ── ⚡ Rate-limit anti-spam (applies to ALL message types if enabled) ──
         antispam_active = group.get("antispam", False)
@@ -3659,6 +3884,7 @@ def register_handlers(bot):
             now = _time.time()
             key = (message.chat.id, message.from_user.id)
             dq  = _msg_timestamps[key]
+            _msg_timestamps.touch(key)
             dq.append(now)
             # Evict timestamps outside window
             while dq and dq[0] < now - _SPAM_WINDOW:
@@ -3833,7 +4059,7 @@ def register_handlers(bot):
                                     else:
                                         mentions.append(f"<a href='tg://user?id={ad.user.id}'>{html.escape(ad.user.first_name)}</a>")
                             admin_text = " ".join(mentions) if mentions else "Admins"
-                        except:
+                        except Exception:
                             admin_text = "Admins"
                         try:
                             safe_name = html.escape(message.from_user.first_name or "User")
@@ -3859,9 +4085,9 @@ def register_handlers(bot):
                                                 f"🏘️ Group: {html.escape(message.chat.title or str(message.chat.id))} (<code>{message.chat.id}</code>)",
                                                 parse_mode="HTML"
                                             )
-                                        except:
+                                        except Exception:
                                             pass
-                            except:
+                            except Exception:
                                 pass
                         except Exception as e:
                             logger.error(f"Keyword alert send failed: {e}")
@@ -3872,7 +4098,7 @@ def register_handlers(bot):
         if group.get("lock_chat_off") and not user_is_admin and not user_is_owner:
             try:
                 bot.delete_message(message.chat.id, message.message_id)
-            except:
+            except Exception:
                 pass
             db.log_event(f"🔒 Chat Off: message deleted for {message.from_user.id} in {message.chat.id}")
             return
@@ -3884,34 +4110,34 @@ def register_handlers(bot):
                 if ctype == 'sticker' and group.get("lock_sticker"):
                     try:
                         bot.delete_message(message.chat.id, message.message_id)
-                    except:
+                    except Exception:
                         pass
                     db.log_event(f"🔒 Sticker deleted for {message.from_user.id} in {message.chat.id} (lock_sticker)")
                     return
                 elif ctype == 'animation' and group.get("lock_animation"):
                     try:
                         bot.delete_message(message.chat.id, message.message_id)
-                    except:
+                    except Exception:
                         pass
                     db.log_event(f"🔒 GIF deleted for {message.from_user.id} in {message.chat.id} (lock_animation)")
                     return
                 elif ctype in ('photo','video','document','audio','voice','video_note') and group.get("lock_media"):
                     try:
                         bot.delete_message(message.chat.id, message.message_id)
-                    except:
+                    except Exception:
                         pass
                     db.log_event(f"🔒 Media deleted for {message.from_user.id} in {message.chat.id} (lock_media)")
                     return
                 elif ctype == 'poll' and group.get("lock_poll"):
                     try:
                         bot.delete_message(message.chat.id, message.message_id)
-                    except:
+                    except Exception:
                         pass
                     return
                 elif ctype == 'game' and group.get("lock_game"):
                     try:
                         bot.delete_message(message.chat.id, message.message_id)
-                    except:
+                    except Exception:
                         pass
                     return
                 # URL check (text/caption)
@@ -3936,7 +4162,7 @@ def register_handlers(bot):
                             bot.delete_message(message.chat.id, message.message_id)
                             db.log_event(f"🔒 URL deleted for {message.from_user.id} in {message.chat.id} (lock_url)")
                             return
-                        except:
+                        except Exception:
                             pass
                 # Forward check
                 if group.get("lock_forward") and (getattr(message, 'forward_from', None) or getattr(message, 'forward_from_chat', None) or getattr(message, 'forward_sender_name', None)):
@@ -3944,7 +4170,7 @@ def register_handlers(bot):
                         bot.delete_message(message.chat.id, message.message_id)
                         db.log_event(f"🔒 Forward deleted for {message.from_user.id} in {message.chat.id} (lock_forward)")
                         return
-                    except:
+                    except Exception:
                         pass
                 # Inline (via_bot)
                 if group.get("lock_inline") and getattr(message, 'via_bot', None):
@@ -3952,7 +4178,7 @@ def register_handlers(bot):
                         bot.delete_message(message.chat.id, message.message_id)
                         db.log_event(f"🔒 Inline deleted for {message.from_user.id} in {message.chat.id} (lock_inline)")
                         return
-                    except:
+                    except Exception:
                         pass
             except Exception as e:
                 logger.error(f"Granular lock check failed: {e}")

@@ -1,0 +1,14 @@
+# Fully-pinned lock file — regenerated from a verified environment.
+# Use for reproducible deploys:  pip install -r requirements.lock
+
+fastapi==0.165.2
+uvicorn==0.56.0
+pyTelegramBotAPI==4.38.0
+jinja2==3.1.6
+pydantic==2.14.4
+python-multipart==0.0.34
+aiofiles==25.1.0
+python-dotenv==1.2.4
+captcha==0.7.1
+Pillow==13.0.0
+psycopg2-binary==2.9.13

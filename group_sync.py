@@ -21,7 +21,8 @@ from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
 
-_tracked_job_threads = []  # test/diagnostic handle only
+_tracked_job_threads = []  # test/diagnostic handle only (pruned below)
+_MAX_TRACKED_THREADS = 200
 
 MAX_JOB_ATTEMPTS = 2       # one retry for transient failures
 RETRY_BACKOFF_SECONDS = 1.5
@@ -30,13 +31,20 @@ RETRY_BACKOFF_SECONDS = 1.5
 # ──────────────────────────────────────────────────────────────
 # Startup: mark orphaned jobs from a previous process
 # ──────────────────────────────────────────────────────────────
+STALE_HEARTBEAT_MINUTES = 5     # a live worker heartbeats every loop
+HEARTBEAT_INTERVAL_SECONDS = 20
+
+
 def mark_stale_jobs_on_startup():
-    """Called once at app startup. Any pending/running job is orphaned — no
-    worker from this process is alive for it, so mark it interrupted and let
-    the admin re-trigger via the dashboard (or just wait for new events)."""
+    """Reap only genuinely orphaned sync jobs.
+
+    A job is orphaned when its heartbeat has gone cold AND it is not owned by
+    this process. Jobs owned by this instance, or heartbeating recently from
+    another instance, are left alone — startup must never interrupt live work.
+    """
     try:
         from database import db
-        removed = db.mark_stale_sync_jobs(older_than_minutes=0)
+        removed = db.mark_stale_sync_jobs(older_than_minutes=STALE_HEARTBEAT_MINUTES)
         if removed:
             log.info("Marked %s interrupted sync job(s) from a previous process", removed)
         return removed
@@ -71,6 +79,9 @@ def start_sync_job(chat_id, reason='manual', bot=None):
         )
         thread.start()
         _tracked_job_threads.append(thread)
+        # Never let this grow without bound: drop finished threads.
+        if len(_tracked_job_threads) > _MAX_TRACKED_THREADS:
+            _tracked_job_threads[:] = [t for t in _tracked_job_threads if t.is_alive()]
         return job_id, 'queued'
 
     except Exception as e:
@@ -99,6 +110,9 @@ def _run_job(job_id, bot=None):
                 job_id, 'running',
                 members_before=db.count_group_members(chat_id),
             )
+            # Prove this worker is alive so a concurrent instance's startup
+            # reaper never mistakes the job for an orphan.
+            db.heartbeat_sync_job(job_id)
 
             # Reconcile group registration (idempotent upsert)
             db.register_group(chat_id)

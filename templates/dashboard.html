@@ -1251,6 +1251,9 @@ input:checked+.mini-slider:before{transform:translateX(18px);}
 </div>
 
 <script>
+// Single canonical HTML escaper — used by every dynamic innerHTML path.
+function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
 // ── TOAST ──
 (function(){
   const p=new URLSearchParams(window.location.search);
@@ -1338,11 +1341,12 @@ async function refreshSync(){
           const badge = j.status==='success' ? 'badge-success'
                      : j.status==='running'||j.status==='pending' ? 'badge-cyan'
                      : j.status==='failed'||j.status==='interrupted' ? 'badge-danger':'badge-muted';
-          const when = (j.created_at||'').slice(0,19).replace('T',' ');
+          const when = esc((j.created_at||'').slice(0,19).replace('T',' '));
           const mem = j.members_synced != null ? j.members_synced : '—';
           const api = j.members_total != null ? j.members_total : '—';
-          const errCell = j.error ? `<br><small style="color:#fb7185;">${j.error}</small>` : '';
-          return `<tr><td>#${j.id}</td><td><code>${j.chat_id}</code></td><td><span class="badge ${badge}">${j.status}</span>${errCell}</td><td>${mem}</td><td>${api}</td><td>${when}</td></tr>`;
+          // j.error is a Telegram API message: it can contain group/user text.
+          const errCell = j.error ? `<br><small style="color:#fb7185;">${esc(j.error)}</small>` : '';
+          return `<tr><td>#${esc(j.id)}</td><td><code>${esc(j.chat_id)}</code></td><td><span class="badge ${badge}">${esc(j.status)}</span>${errCell}</td><td>${esc(mem)}</td><td>${esc(api)}</td><td>${when}</td></tr>`;
         }).join('');
       }
     }
@@ -1354,13 +1358,11 @@ async function refreshLogs(){
   try{
     const logs=await (await fetch('/api/logs?limit=50')).json();
     const html=logs.length
-      ?logs.map(l=>`<div class="log-entry"><span class="log-text">${esc(l.event)}</span><span class="log-time">${l.timestamp}</span></div>`).join('')
+      ?logs.map(l=>`<div class="log-entry"><span class="log-text">${esc(l.event)}</span><span class="log-time">${esc(l.timestamp)}</span></div>`).join('')
       :'<div class="empty"><div class="e-icon">📭</div>No logs yet</div>';
     ['liveLogBox','fullLogBox'].forEach(id=>{const b=document.getElementById(id);if(b)b.innerHTML=html;});
   }catch(e){}
 }
-
-function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
 
 async function refreshHealth(){
   try{
@@ -1936,7 +1938,6 @@ const TG_COLORS=['#ff8e86','#ffa85c','#b694f9','#5ccc5c','#4fc5d6','#5ba8f5','#f
 const TG_TYPE_LABEL={photo:'Photo',video:'Video',animation:'GIF',sticker:'Sticker',document:'File',voice:'Voice message',audio:'Audio',video_note:'Video message',contact:'Contact',location:'Location',venue:'Venue',poll:'Poll',dice:'Dice',game:'Game'};
 let tgState={chats:[],filter:'all',current:null,messages:[],hasMore:false,pagedBack:false,oldestId:null,initialized:false};
 
-function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function tgColor(id){let h=0;const s=String(id);for(let i=0;i<s.length;i++){h=(h*31+s.charCodeAt(i))|0;}return TG_COLORS[Math.abs(h)%TG_COLORS.length];}
 function tgInitial(name){const t=String(name||'?').trim();return esc(t.charAt(0).toUpperCase()||'?');}
 function tgIsGroup(c){return c.chat_type==='group'||c.chat_type==='supergroup';}

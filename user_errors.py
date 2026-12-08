@@ -21,6 +21,15 @@ def friendly_error(error):
         return "I don't have the required permission. Please check my group admin rights and try again."
     if any(part in msg for part in ('user not found', 'user_id_invalid', 'peer_id_invalid', 'user_id is empty')):
         return "I couldn't find that user. Reply to their message or provide a valid user ID or known @username."
+    # Telegram says this when only_if_banned=True is used on a user who is not
+    # currently banned. It used to fall through to the generic "Something went
+    # wrong", which made a no-op unban look like a real failure.
+    # Telegram uses both the prose form and the underscore code.
+    if any(part in msg for part in ('user is not banned', 'user_is_not_banned',
+                                    'participant_id_invalid')):
+        return "That user is not currently banned, so there was nothing to lift."
+    if 'not enough rights to restrict' in msg or 'chat_admin_required' in msg:
+        return "I need the 'Ban users' admin right to do that. Please grant it and try again."
     if any(part in msg for part in ('bot is not a member', 'bot was kicked', 'bot_kicked')):
         return "I'm no longer a member of this chat. Add me back and check my permissions."
     if 'chat not found' in msg:

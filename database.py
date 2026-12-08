@@ -14,6 +14,7 @@ import sys
 import json
 import threading
 import time as _time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 # Load .env so DATABASE_URL is picked up even when running the bot standalone
@@ -123,6 +124,10 @@ class _Cache:
         with self._lock:
             self._store.clear()
 
+
+# Unique identity for THIS process run. Sync jobs record it as owner_id so one
+# instance never reaps another instance's live job at startup.
+PROCESS_INSTANCE_ID = f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
 
 _group_cache = _Cache(ttl=15)
 _config_cache = _Cache(ttl=60)
@@ -448,6 +453,12 @@ class Database:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # Owner + heartbeat: a job belongs to the process instance that started
+        # it (owner_id) and is kept alive by heartbeat_at. Startup only reaps
+        # jobs whose owner is gone and whose heartbeat has gone cold — it must
+        # never mark another running instance's live job as interrupted.
+        for col in ("owner_id TEXT", "heartbeat_at TIMESTAMP"):
+            c.execute(f"ALTER TABLE sync_jobs ADD COLUMN IF NOT EXISTS {col}")
         c.execute("CREATE INDEX IF NOT EXISTS idx_sync_jobs_chat ON sync_jobs(chat_id, created_at DESC)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_sync_jobs_status ON sync_jobs(status)")
         # Atomic duplicate-prevention: only one pending/running job per group.
@@ -569,7 +580,7 @@ class Database:
         c.execute("""
             CREATE TABLE IF NOT EXISTS user_mutes (
                 id BIGSERIAL PRIMARY KEY, chat_id TEXT NOT NULL, user_id TEXT NOT NULL,
-                muted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, unmute_at TIMESTAMP NOT NULL,
+                muted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, unmute_at TIMESTAMP,
                 reason TEXT, muted_by TEXT, is_active INTEGER DEFAULT 1,
                 UNIQUE(chat_id, user_id)
             )
@@ -577,6 +588,12 @@ class Database:
         c.execute("CREATE INDEX IF NOT EXISTS idx_user_mutes_chat_id ON user_mutes(chat_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_user_mutes_user_id ON user_mutes(user_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_user_mutes_unmute_at ON user_mutes(unmute_at)")
+        # Permanent mutes store unmute_at = NULL. Older databases created the
+        # column as NOT NULL, which made /mute impossible to persist.
+        try:
+            c.execute("ALTER TABLE user_mutes ALTER COLUMN unmute_at DROP NOT NULL")
+        except Exception:
+            pass
 
         # ── USER BANS ──
         c.execute("""
@@ -704,7 +721,7 @@ class Database:
                     for row in c.fetchall():
                         try:
                             conf[row['key']] = json.loads(row['value'])
-                        except:
+                        except Exception:
                             conf[row['key']] = row['value']
 
                     # Environment variables seed the config ONLY when the DB
@@ -833,7 +850,7 @@ class Database:
                                     # Try PG syntax first, fallback to SQLite
                                     try:
                                         c.execute(f"ALTER TABLE groups ADD COLUMN IF NOT EXISTS {key} INTEGER DEFAULT 0")
-                                    except:
+                                    except Exception:
                                         c.execute(f"ALTER TABLE groups ADD COLUMN {key} INTEGER DEFAULT 0")
                                     self.conn.commit()
                                     c.execute(f"UPDATE groups SET {key}=%s WHERE chat_id=%s", (value, str_id))
@@ -910,7 +927,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT 1 FROM approved_users WHERE chat_id=%s AND user_id=%s", (str(chat_id), str(user_id)))
                     return c.fetchone() is not None
-                except:
+                except Exception:
                     return True
 
     def approve_user(self, chat_id, user_id, approved_by=None):
@@ -947,7 +964,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT user_id, approved_by, approved_at FROM approved_users WHERE chat_id=%s ORDER BY approved_at DESC", (str(chat_id),))
                     return [dict(r) for r in c.fetchall()]
-                except:
+                except Exception:
                     return []
 
     def add_filter(self, chat_id, trigger, filter_data):
@@ -994,7 +1011,7 @@ class Database:
                     c.execute("SELECT name, username, reputation, is_banned, banned_reason, warnings FROM users WHERE user_id=%s", (str_id,))
                     row = c.fetchone()
                     return dict(row) if row else {"name": "Unknown", "username": None, "reputation": 0, "is_banned": False, "warnings": 0}
-                except:
+                except Exception:
                     return {}
 
     def ensure_user(self, user_id, name="Unknown", username=None, role="member", chat_id=None, chat_name=None,
@@ -1083,7 +1100,7 @@ class Database:
                 c = self.conn.cursor()
                 c.execute("UPDATE groups SET message_count = message_count + 1, last_active = %s WHERE chat_id=%s", (now, str(chat_id)))
                 self.conn.commit()
-            except:
+            except Exception:
                 pass
 
     def get_extra_group_info(self):
@@ -1095,7 +1112,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT chat_id, name, message_count, member_count, last_active, antispam, strict_mode, max_warnings FROM groups")
                     return {row['chat_id']: dict(row) for row in c.fetchall()}
-                except:
+                except Exception:
                     return {}
 
     def get_user(self, user_id):
@@ -1109,7 +1126,7 @@ class Database:
                     c.execute("SELECT * FROM users WHERE user_id=%s", (str_id,))
                     row = c.fetchone()
                     return dict(row) if row else {}
-                except:
+                except Exception:
                     return {}
 
     def get_user_by_username(self, username):
@@ -1123,7 +1140,7 @@ class Database:
                     c.execute("SELECT * FROM users WHERE LOWER(username)=%s", (uname,))
                     row = c.fetchone()
                     return dict(row) if row else {}
-                except:
+                except Exception:
                     return {}
 
     def add_warning(self, user_id, name="Unknown"):
@@ -1139,7 +1156,7 @@ class Database:
                 row = c.fetchone()
                 self.conn.commit()
                 return row['warnings'] if row else 0
-            except:
+            except Exception:
                 return 0
 
     def remove_warning(self, user_id):
@@ -1155,7 +1172,7 @@ class Database:
                 row = c.fetchone()
                 self.conn.commit()
                 return int(row['warnings']) if row else 0
-            except:
+            except Exception:
                 return 0
 
     def reset_warnings(self, user_id):
@@ -1167,7 +1184,7 @@ class Database:
                 c = self.conn.cursor()
                 c.execute("UPDATE users SET warnings = 0 WHERE user_id=%s", (str_id,))
                 self.conn.commit()
-            except:
+            except Exception:
                 pass
 
     # ── WARNING HISTORY (per-group) ──
@@ -1316,7 +1333,7 @@ class Database:
                     c.execute("SELECT COUNT(*) as cs FROM scheduled_messages WHERE status='pending'")
                     base['total_scheduled'] = c.fetchone()['cs']
                     return base
-                except:
+                except Exception:
                     return base
 
     def get_all_users(self):
@@ -1328,7 +1345,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT * FROM users ORDER BY first_seen DESC")
                     return {row['user_id']: dict(row) for row in c.fetchall()}
-                except:
+                except Exception:
                     return {}
 
     def get_all_groups(self):
@@ -1408,7 +1425,7 @@ class Database:
                     c.execute("SELECT * FROM groups WHERE chat_id LIKE %s OR name LIKE %s", (q, q))
                     groups = {row['chat_id']: dict(row) for row in c.fetchall()}
                     return users, groups
-                except:
+                except Exception:
                     return {}, {}
 
     # ----------------------------------------------------------
@@ -1554,7 +1571,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT user_id, name, warnings FROM users WHERE warnings > 0 ORDER BY warnings DESC LIMIT %s", (limit,))
                     return [dict(row) for row in c.fetchall()]
-                except:
+                except Exception:
                     return []
 
     def delete_user(self, user_id):
@@ -1566,7 +1583,7 @@ class Database:
                 c = self.conn.cursor()
                 c.execute("DELETE FROM users WHERE user_id=%s", (str_id,))
                 self.conn.commit()
-            except:
+            except Exception:
                 pass
 
     def delete_group(self, chat_id):
@@ -1581,7 +1598,7 @@ class Database:
                 c.execute("DELETE FROM bad_words WHERE chat_id=%s", (str_id,))
                 c.execute("DELETE FROM approved_users WHERE chat_id=%s", (str_id,))
                 self.conn.commit()
-            except:
+            except Exception:
                 pass
 
     def global_ban_user(self, user_id, reason="Admin banned", banner="System"):
@@ -1594,7 +1611,7 @@ class Database:
                 c.execute("UPDATE users SET is_banned=1, banned_reason=%s WHERE user_id=%s", (reason, str_id))
                 c.execute("INSERT INTO global_bans (user_id, reason, banned_by) VALUES (%s, %s, %s) ON CONFLICT(user_id) DO UPDATE SET reason=excluded.reason, banned_by=excluded.banned_by, banned_at=CURRENT_TIMESTAMP", (str_id, reason, banner))
                 self.conn.commit()
-            except:
+            except Exception:
                 pass
 
     def global_unban_user(self, user_id):
@@ -1607,7 +1624,7 @@ class Database:
                 c.execute("UPDATE users SET is_banned=0, banned_reason=NULL WHERE user_id=%s", (str_id,))
                 c.execute("DELETE FROM global_bans WHERE user_id=%s", (str_id,))
                 self.conn.commit()
-            except:
+            except Exception:
                 pass
 
     def get_global_bans(self):
@@ -1619,8 +1636,26 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT * FROM global_bans ORDER BY banned_at DESC")
                     return [dict(r) for r in c.fetchall()]
-                except:
+                except Exception:
                     return []
+
+    def is_globally_banned(self, user_id):
+        """True when `user_id` is on the global ban list.
+
+        This is the read path that makes global bans ENFORCED (join + message
+        handlers) instead of being a write-only record nobody checks.
+        """
+        with self._read_guard():
+            if not self._check_conn():
+                return False
+            str_id = str(user_id)
+            with self.lock:
+                try:
+                    c = self.conn.cursor()
+                    c.execute("SELECT 1 AS hit FROM global_bans WHERE user_id=%s", (str_id,))
+                    return c.fetchone() is not None
+                except Exception:
+                    return False
 
     def update_reputation(self, user_id, amount):
         if not self._check_conn():
@@ -1634,19 +1669,23 @@ class Database:
                 row = c.fetchone()
                 self.conn.commit()
                 return row['reputation'] if row else 0
-            except:
+            except Exception:
                 return 0
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # TIME-BASED MUTE/BAN SYSTEM
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    def mute_user(self, chat_id, user_id, duration_seconds, reason="Spam", muted_by=None):
-        """Add a temporary mute for user in chat"""
+    def mute_user(self, chat_id, user_id, duration_seconds=None, reason="Spam", muted_by=None):
+        """Add a mute for user in chat (duration_seconds=None = until manually unmuted)"""
         if not self._check_conn():
             return
         str_chat = str(chat_id)
         str_user = str(user_id)
-        unmute_at = (datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)).strftime("%Y-%m-%d %H:%M:%S")
+        # duration_seconds=None means a permanent mute: unmute_at stays NULL.
+        # It used to be required, so /mute had to invent a duration (or crash).
+        unmute_at = None
+        if duration_seconds:
+            unmute_at = (datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)).strftime("%Y-%m-%d %H:%M:%S")
         with self.lock:
             try:
                 c = self.conn.cursor()
@@ -1657,7 +1696,8 @@ class Database:
                     (str_chat, str_user, unmute_at, reason, muted_by)
                 )
                 self.conn.commit()
-                self.log_event(f"ðŸ”‡ Mute: {str_user} in {str_chat} for {duration_seconds}s by {muted_by}")
+                dur_str = f"{duration_seconds}s" if duration_seconds else "permanent"
+                self.log_event(f"🔇 Mute: {str_user} in {str_chat} for {dur_str} by {muted_by}")
             except Exception as e:
                 print(f"Error in mute_user: {e}")
 
@@ -1686,9 +1726,9 @@ class Database:
             with self.lock:
                 try:
                     c = self.conn.cursor()
-                    c.execute("SELECT * FROM user_mutes WHERE chat_id=%s AND user_id=%s AND is_active=1 AND unmute_at > %s", (str_chat, str_user, now_str))
+                    c.execute("SELECT * FROM user_mutes WHERE chat_id=%s AND user_id=%s AND is_active=1 AND (unmute_at IS NULL OR unmute_at > %s)", (str_chat, str_user, now_str))
                     return c.fetchone() is not None
-                except:
+                except Exception:
                     return False
 
     def get_expired_mutes(self):
@@ -1702,7 +1742,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT * FROM user_mutes WHERE is_active=1 AND unmute_at <= %s", (now_str,))
                     return [dict(r) for r in c.fetchall()]
-                except:
+                except Exception:
                     return []
 
     def ban_user(self, chat_id, user_id, duration_seconds=None, reason="Violation", banned_by=None):
@@ -1725,7 +1765,7 @@ class Database:
                 )
                 self.conn.commit()
                 dur_str = f"{duration_seconds}s" if duration_seconds else "permanent"
-                self.log_event(f"ðŸš« Ban: {str_user} in {str_chat} ({dur_str}) by {banned_by}")
+                self.log_event(f"🚫 Ban: {str_user} in {str_chat} ({dur_str}) by {banned_by}")
             except Exception as e:
                 print(f"Error in ban_user: {e}")
 
@@ -1756,7 +1796,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT * FROM user_bans WHERE chat_id=%s AND user_id=%s AND is_active=1 AND (unban_at IS NULL OR unban_at > %s)", (str_chat, str_user, now_str))
                     return c.fetchone() is not None
-                except:
+                except Exception:
                     return False
 
     def get_expired_bans(self):
@@ -1770,7 +1810,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT * FROM user_bans WHERE is_active=1 AND unban_at IS NOT NULL AND unban_at <= %s", (now_str,))
                     return [dict(r) for r in c.fetchall()]
-                except:
+                except Exception:
                     return []
 
     def get_mutes(self, chat_id):
@@ -1783,9 +1823,9 @@ class Database:
             with self.lock:
                 try:
                     c = self.conn.cursor()
-                    c.execute("SELECT * FROM user_mutes WHERE chat_id=%s AND is_active=1 AND unmute_at > %s ORDER BY unmute_at ASC", (str_chat, now_str))
+                    c.execute("SELECT * FROM user_mutes WHERE chat_id=%s AND is_active=1 AND (unmute_at IS NULL OR unmute_at > %s) ORDER BY unmute_at ASC NULLS LAST", (str_chat, now_str))
                     return [dict(r) for r in c.fetchall()]
-                except:
+                except Exception:
                     return []
 
     def get_bans(self, chat_id):
@@ -1800,7 +1840,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT * FROM user_bans WHERE chat_id=%s AND is_active=1 AND (unban_at IS NULL OR unban_at > %s) ORDER BY banned_at DESC", (str_chat, now_str))
                     return [dict(r) for r in c.fetchall()]
-                except:
+                except Exception:
                     return []
 
     def get_all_active_mutes(self):
@@ -1880,7 +1920,7 @@ class Database:
                         (str_chat, str_user, limit)
                     )
                     return [dict(r) for r in c.fetchall()]
-                except:
+                except Exception:
                     return []
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1913,7 +1953,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT * FROM scheduled_messages WHERE status='pending' AND scheduled_at <= NOW() ORDER BY scheduled_at ASC")
                     return [dict(r) for r in c.fetchall()]
-                except:
+                except Exception:
                     return []
 
     def update_scheduled_message_status(self, message_id, status):
@@ -1951,7 +1991,7 @@ class Database:
                     c = self.conn.cursor()
                     c.execute("SELECT event, timestamp FROM logs ORDER BY timestamp DESC LIMIT %s", (limit,))
                     return [dict(row) for row in c.fetchall()]
-                except:
+                except Exception:
                     return []
 
     def clear_logs(self):
@@ -2050,7 +2090,7 @@ class Database:
                     c.execute("SELECT * FROM user_stats WHERE user_id=%s", (str_id,))
                     row = c.fetchone()
                     return dict(row) if row else {"user_id": str_id, "messages_sent": 0, "links_shared": 0, "warnings_received": 0, "infractions_count": 0, "last_activity": None}
-                except:
+                except Exception:
                     return {}
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -2153,7 +2193,7 @@ class Database:
                 row = c.fetchone()
                 result["user_total"] = int(row["total_messages"]) if row else 1
 
-                # 6) User milestones â€” recorded once ever per group/user/milestone.
+                # 6) User milestones — recorded once ever per group/user/milestone.
                 #    INSERT OR IGNORE + rowcount makes this safe under concurrency.
                 for m in user_milestones:
                     if result["user_total"] >= m:
@@ -2164,7 +2204,7 @@ class Database:
                         if c.rowcount > 0:
                             result["user_milestones"].append(m)
 
-                # 7) Daily group milestones â€” recorded once per group/date/milestone.
+                # 7) Daily group milestones — recorded once per group/date/milestone.
                 for m in group_milestones:
                     if result["group_today_total"] >= m:
                         c.execute(
@@ -2675,11 +2715,11 @@ class Database:
             try:
                 c = self.conn.cursor()
                 c.execute(
-                    """INSERT INTO sync_jobs (chat_id, status, reason, started_at, updated_at)
-                       VALUES (%s, 'pending', %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    """INSERT INTO sync_jobs (chat_id, status, reason, started_at, updated_at, owner_id, heartbeat_at)
+                       VALUES (%s, 'pending', %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, %s, CURRENT_TIMESTAMP)
                        ON CONFLICT (chat_id) WHERE status IN ('pending','running') DO NOTHING
                        RETURNING id""",
-                    (str_id, reason or 'manual')
+                    (str_id, reason or 'manual', PROCESS_INSTANCE_ID)
                 )
                 row = c.fetchone()
                 if row:
@@ -2785,19 +2825,34 @@ class Database:
                     return []
 
     def mark_stale_sync_jobs(self, older_than_minutes=1):
-        """On app start: mark any pending/running job as interrupted — no
-        in-process worker was alive when the process booted, so any persisted
-        job is orphaned. Honest resume semantics; admin can re-trigger.
+        """Reap orphaned sync jobs.
+
+        A job is only orphaned when BOTH hold:
+          * its heartbeat has gone cold (older than `stale_seconds`), and
+          * it is not owned by this process instance.
+
+        Previously the startup path passed `older_than_minutes=0`, producing
+        `created_at < NOW() - 0` — which matched EVERY job. A redeploy, a
+        second instance, or `uvicorn --workers 2` therefore marked another
+        process's live job "interrupted", freeing the partial unique index and
+        letting a duplicate concurrent sync start for the same group.
         """
         if not self._check_conn():
             return 0
+        stale_seconds = max(1, int(older_than_minutes * 60))
         with self.lock:
             try:
                 c = self.conn.cursor()
                 c.execute(
-                    """UPDATE sync_jobs SET status='interrupted', error='Interrupted by process restart', updated_at=CURRENT_TIMESTAMP
-                       WHERE status IN ('pending','running') AND created_at < NOW() - INTERVAL '1 minute' * %s""",
-                    (int(older_than_minutes),)
+                    """UPDATE sync_jobs
+                          SET status='interrupted',
+                              error='Interrupted: owning process stopped responding',
+                              updated_at=CURRENT_TIMESTAMP
+                        WHERE status IN ('pending','running')
+                          AND owner_id IS DISTINCT FROM %s
+                          AND COALESCE(heartbeat_at, updated_at, created_at)
+                              < NOW() - (%s * INTERVAL '1 second')""",
+                    (PROCESS_INSTANCE_ID, stale_seconds),
                 )
                 count = c.rowcount or 0
                 self.conn.commit()
@@ -2809,6 +2864,24 @@ class Database:
                     pass
                 print(f"Error in mark_stale_sync_jobs: {e}")
                 return 0
+
+    def heartbeat_sync_job(self, job_id):
+        """Touch a running job so other instances can tell it is alive."""
+        if not self._check_conn():
+            return
+        with self.lock:
+            try:
+                c = self.conn.cursor()
+                c.execute(
+                    "UPDATE sync_jobs SET heartbeat_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=%s",
+                    (job_id,),
+                )
+                self.conn.commit()
+            except Exception:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
 
     def get_sync_stats(self):
         with self._read_guard():
