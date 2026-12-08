@@ -208,7 +208,7 @@ def join_lobby(game_id, player2_id, player2_name):
     except Exception as e:
         try:
             db.conn.rollback()
-        except:
+        except Exception:
             pass
         logger.error(f"Join lobby error: {e}")
         return False, "Error joining"
@@ -297,7 +297,7 @@ def make_move(game_id, player_id, position):
     except Exception as e:
         try:
             db.conn.rollback()
-        except:
+        except Exception:
             pass
         logger.error(f"Make move error: {e}")
         return None, "Error processing move"

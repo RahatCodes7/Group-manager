@@ -16,6 +16,22 @@ class BotManager:
         self.thread = None
         self._stop_event = threading.Event()
         self.scheduler_thread = None
+        # Each scheduler run gets its OWN stop event. Previously one shared
+        # event was cleared on every start, which resurrected scheduler threads
+        # that were mid-sleep from a previous run — leaking a thread per restart
+        # and firing duplicate "Auto-Unban/Unmute" messages forever.
+        self._scheduler_stop = threading.Event()
+        # Serialises start_bot/stop_bot so two concurrent dashboard requests
+        # cannot spawn two pollers/schedulers for the same token.
+        self._lifecycle_lock = threading.RLock()
+
+    def _join_scheduler(self, timeout=10):
+        """Stop and join the current scheduler thread (no-op when absent)."""
+        self._scheduler_stop.set()
+        t = self.scheduler_thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
+        self.scheduler_thread = None
 
     def start_bot(self):
         config = db.get_config()
@@ -33,12 +49,18 @@ class BotManager:
             logger.info("Bot is set to stopped in config.")
             return False
 
-        if self.thread and self.thread.is_alive():
-            logger.info("Bot is already running.")
-            return True
+        with self._lifecycle_lock:
+            if self.thread and self.thread.is_alive():
+                logger.info("Bot is already running.")
+                return True
+            return self._start_bot_locked(token)
 
+    def _start_bot_locked(self, token):
         try:
-            self._stop_event.clear()
+            # Fresh events per run — old threads keep their own (set) events
+            # and therefore always exit instead of being resurrected.
+            self._stop_event = threading.Event()
+            self._scheduler_stop = threading.Event()
             # Middleware lets the Message Log observe every incoming message
             # without consuming it (see message_log/capture.py). Must be set before TeleBot().
             apihelper.ENABLE_MIDDLEWARE = True
@@ -48,11 +70,17 @@ class BotManager:
             register_handlers(self.bot)
 
             logger.info("Starting bot polling thread...")
-            self.thread = threading.Thread(target=self._run_polling, daemon=True, name="BotPollingThread")
+            self.thread = threading.Thread(
+                target=self._run_polling, args=(self._stop_event,),
+                daemon=True, name="BotPollingThread",
+            )
             self.thread.start()
 
-            # Start auto-unmute/unban scheduler
-            self.scheduler_thread = threading.Thread(target=self._run_scheduler, daemon=True, name="SchedulerThread")
+            # Start auto-unmute/unban scheduler with its own stop event
+            self.scheduler_thread = threading.Thread(
+                target=self._run_scheduler, args=(self._scheduler_stop,),
+                daemon=True, name="SchedulerThread",
+            )
             self.scheduler_thread.start()
 
             db.log_event("🚀 Bot engine started")
@@ -63,9 +91,10 @@ class BotManager:
             self.bot = None
             return False
 
-    def _run_polling(self):
+    def _run_polling(self, stop_event=None):
+        stop_event = stop_event or self._stop_event
         consecutive_conflicts = 0
-        while not self._stop_event.is_set():
+        while not stop_event.is_set():
             try:
                 logger.info("Polling started.")
                 # We MUST include 'chat_member' in allowed_updates to receive status changes for all members in supergroups
@@ -87,19 +116,23 @@ class BotManager:
                         "toggle, or another deployed copy sharing BOT_TOKEN). "
                         f"Retrying in 30s. ({consecutive_conflicts} consecutive conflicts)"
                     )
-                    if not self._stop_event.is_set():
-                        time.sleep(30)
+                    # Event-based wait so stop_bot() interrupts it immediately
+                    stop_event.wait(30)
                     continue
                 consecutive_conflicts = 0
                 logger.error(f"Polling error: {e}")
-                if not self._stop_event.is_set():
-                    time.sleep(5)
+                stop_event.wait(5)
         logger.info("Bot polling thread stopped.")
 
-    def _run_scheduler(self):
-        """Background scheduler for auto-unmute and auto-unban"""
+    def _run_scheduler(self, stop_event=None):
+        """Background scheduler for auto-unmute and auto-unban.
+
+        Receives its own `stop_event` (one per run) so a restart can never
+        resurrect a thread from a previous generation.
+        """
+        stop_event = stop_event or self._scheduler_stop
         logger.info("Auto-unmute scheduler started.")
-        while not self._stop_event.is_set():
+        while not stop_event.is_set():
             try:
                 # Check for expired mutes
                 expired_mutes = db.get_expired_mutes()
@@ -229,7 +262,7 @@ class BotManager:
                                             f"👢 <b>CAPTCHA Kick:</b> User <code>{user_id}</code> was kicked for not completing the CAPTCHA in time.",
                                             parse_mode="HTML"
                                         )
-                                    except:
+                                    except Exception:
                                         pass
                                 except Exception as e:
                                     logger.error(f"CAPTCHA kick failed for {user_id}: {e}")
@@ -255,7 +288,7 @@ class BotManager:
                                             f"🔊 <b>CAPTCHA Timeout:</b> User <code>{user_id}</code> was automatically unmuted after the CAPTCHA mute period expired.",
                                             parse_mode="HTML"
                                         )
-                                    except:
+                                    except Exception:
                                         pass
                                 except Exception as e:
                                     logger.error(f"CAPTCHA auto-unmute failed for {user_id}: {e}")
@@ -264,41 +297,50 @@ class BotManager:
                 except Exception as e:
                     logger.error(f"CAPTCHA scheduler error: {e}")
 
-                # Run scheduler every 30 seconds
-                time.sleep(30)
+                # Run scheduler every 30 seconds (interruptible by stop_bot)
+                stop_event.wait(30)
             except Exception as e:
                 logger.error(f"Scheduler error: {e}")
-                time.sleep(30)
+                stop_event.wait(30)
         logger.info("Auto-unmute scheduler stopped.")
 
     def stop_bot(self):
-        logger.info("Stopping bot...")
-        self._stop_event.set()
-        if self.bot:
-            try:
-                self.bot.stop_polling()
-            except Exception:
-                pass
+        with self._lifecycle_lock:
+            logger.info("Stopping bot...")
+            self._stop_event.set()
+            self._scheduler_stop.set()
+            if self.bot:
+                try:
+                    self.bot.stop_polling()
+                except Exception:
+                    pass
 
-        if self.thread and self.thread.is_alive():
-            # telebot's poller may be blocked inside a long-poll network call,
-            # so give it enough time to fully release getUpdates before a restart.
-            self.thread.join(timeout=15)
+            if self.thread and self.thread.is_alive():
+                # telebot's poller may be blocked inside a long-poll network call,
+                # so give it enough time to fully release getUpdates before a restart.
+                self.thread.join(timeout=15)
 
-        if self.scheduler_thread and self.scheduler_thread.is_alive():
-            self.scheduler_thread.join(timeout=5)
+            # Scheduler sleeps via an interruptible Event.wait(), so it exits
+            # promptly — no leaked thread and no duplicate auto-unban messages.
+            if self.scheduler_thread and self.scheduler_thread.is_alive():
+                self.scheduler_thread.join(timeout=10)
 
-        self.bot = None
-        self.thread = None
-        self.scheduler_thread = None
-        logger.info("Bot stopped.")
-        return True
+            self.bot = None
+            self.thread = None
+            self.scheduler_thread = None
+            logger.info("Bot stopped.")
+            return True
 
     def restart_bot(self):
         logger.info("Restarting bot...")
-        self.stop_bot()
-        time.sleep(1)
-        return self.start_bot()
+        with self._lifecycle_lock:
+            self.stop_bot()
+            time.sleep(1)
+            config = db.get_config()
+            token = config.get("bot_token", "").strip() or os.environ.get("BOT_TOKEN", "").strip()
+            if not token or not config.get("is_running", False):
+                return False
+            return self._start_bot_locked(token)
 
 
 bot_manager = BotManager()

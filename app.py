@@ -17,6 +17,9 @@ from bot_manager import bot_manager
 import group_sync
 import telebot.types as tg_types
 import hashlib
+import hmac
+import time as _time
+import threading
 from tictactoe import init_db
 from user_errors import friendly_error
 
@@ -28,12 +31,84 @@ except Exception:
 # Admin panel protection (set ADMIN_PASSWORD or DASHBOARD_PASSWORD in env to enable)
 ADMIN_PASSWORD = (os.getenv("ADMIN_PASSWORD") or os.getenv("DASHBOARD_PASSWORD") or "").strip()
 
+# ─────────────────────────────────────────────────────────────
+# FAIL-CLOSED AUTH MODE
+# ─────────────────────────────────────────────────────────────
+# This bot stores EVERY group message and private DM (see message_log/).
+# With no ADMIN_PASSWORD the dashboard used to be world-readable. Setting
+# AUTH_REQUIRE_PASSWORD=1 (recommended for public deployments) makes the
+# dashboard refuse to serve data instead of serving it unauthenticated.
+AUTH_REQUIRE_PASSWORD = (
+    os.getenv("AUTH_REQUIRE_PASSWORD", "").strip().lower() in ("1", "true", "yes", "on")
+)
+
+SESSION_COOKIE = "admin_session"
+SESSION_TTL_SECONDS = int(os.getenv("ADMIN_SESSION_HOURS", "720").strip() or "720") * 3600
+
+
+def _auth_locked() -> bool:
+    """True when the dashboard must refuse access because no password is set
+    and fail-closed mode is enabled."""
+    return AUTH_REQUIRE_PASSWORD and not ADMIN_PASSWORD
+
+
+def _password_verifier_v1() -> str:
+    """Legacy cookie value (pre-session), kept only so existing sessions are
+    not kicked out on upgrade; replaced by a signed session on next request."""
+    return hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest()
+
+
+def _session_valid(request: Request) -> bool:
+    """Validate the signed session cookie `expiry.signature` (HMAC over the
+    expiry, keyed with the admin password). Not a static forever-token, and it
+    can be invalidated by rotating ADMIN_PASSWORD."""
+    if not ADMIN_PASSWORD:
+        return False
+    raw = request.cookies.get(SESSION_COOKIE, "")
+    try:
+        exp_s, sig = raw.split(".", 1)
+        expiry = int(exp_s)
+    except (ValueError, AttributeError):
+        return False
+    if expiry < int(_time.time()):
+        return False
+    expected = hmac.new(ADMIN_PASSWORD.encode(), f"v2:{expiry}".encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _new_session_cookie_value() -> str:
+    expiry = int(_time.time()) + SESSION_TTL_SECONDS
+    sig = hmac.new(ADMIN_PASSWORD.encode(), f"v2:{expiry}".encode(), hashlib.sha256).hexdigest()
+    return f"{expiry}.{sig}"
+
+
 def _is_admin_authenticated(request: Request) -> bool:
     if not ADMIN_PASSWORD:
-        return True  # no password set -> open access
-    token = request.cookies.get("admin_auth", "")
-    expected = hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest()
-    return token == expected
+        return not AUTH_REQUIRE_PASSWORD  # no password + fail-closed => deny
+    if _session_valid(request):
+        return True
+    legacy = request.cookies.get("admin_auth", "")
+    if legacy and hmac.compare_digest(legacy, _password_verifier_v1()):
+        return True
+    return False
+
+
+def _locked_page() -> str:
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Dashboard locked</title></head>"
+        "<body style='font-family:system-ui;background:#050814;color:#f1f5f9;"
+        "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0'>"
+        "<div style='max-width:420px;padding:28px;border:1px solid #1e293b;border-radius:16px'>"
+        "<h2>\U0001F512 Dashboard locked</h2>"
+        "<p style='color:#94a3b8'>No <code>ADMIN_PASSWORD</code> is configured while "
+        "<code>AUTH_REQUIRE_PASSWORD=1</code>.</p>"
+        "<p style='color:#94a3b8'>Because this bot stores chat messages, the dashboard "
+        "refuses to serve data until a password is set. Set <code>ADMIN_PASSWORD</code> "
+        "(or disable fail-closed mode) and restart.</p>"
+        "</div></body></html>"
+    )
 
 
 # Paths that must stay publicly reachable (public leaderboard + health probes).
@@ -49,11 +124,18 @@ PUBLIC_PATHS = {
 
 def _admin_guard(request: Request):
     """Returns a response (401/redirect) when auth is required and fails, else None."""
-    if not ADMIN_PASSWORD:
-        return None
     path = request.url.path.rstrip("/") or "/"
     if path in PUBLIC_PATHS:
         return None
+    if _auth_locked():
+        if request.headers.get("accept", "").startswith("text/html"):
+            return HTMLResponse(_locked_page(), status_code=503)
+        return JSONResponse(
+            {"ok": False, "error": "Dashboard locked: set ADMIN_PASSWORD to enable it."},
+            status_code=503,
+        )
+    if not ADMIN_PASSWORD:
+        return None  # explicit open mode
     if _is_admin_authenticated(request):
         return None
     # Public HTML dashboard -> redirect to login; data/API -> 401 JSON
@@ -112,6 +194,12 @@ async def lifespan(application: FastAPI):
         env_owner = os.environ.get("OWNER_USERNAME", "").strip().replace("@", "")
         if env_owner and not config.get("owner_username", "").strip():
             db.update_config("owner_username", env_owner)
+        # Sync OWNER_ID (numeric) from env — the tamper-proof owner identity.
+        # A username can be released and re-registered by someone else, so the
+        # numeric ID is preferred whenever it is configured.
+        env_owner_id = os.environ.get("OWNER_ID", "").strip()
+        if env_owner_id and not str(config.get("owner_id", "") or "").strip():
+            db.update_config("owner_id", env_owner_id)
         # Sync SUPPORT_CHANNEL from env
         env_support = os.environ.get("SUPPORT_CHANNEL", "").strip().replace("@", "")
         if env_support and not config.get("support_channel", "").strip():
@@ -137,6 +225,30 @@ async def lifespan(application: FastAPI):
 
 app = FastAPI(lifespan=lifespan, title="GroupBot Dashboard", version="8.0")
 
+
+# ─────────────────────────────────────────────────────────────
+# BLOCKING-WORK OFFLOAD
+# ─────────────────────────────────────────────────────────────
+# Every endpoint below is `async def`, but the database layer (psycopg2) and the
+# Telegram client are BLOCKING. Calling them on the event loop stalls every
+# other request — worst case a bot restart (sleep + up to 15s join) blocks
+# /health, which makes Render kill and restart the service in a loop.
+from starlette.concurrency import run_in_threadpool
+
+
+async def run_blocking(fn, *args, **kwargs):
+    """Run a blocking (sync) callable off the event loop."""
+    return await run_in_threadpool(lambda: fn(*args, **kwargs))
+
+
+# Leaderboard image: tiny TTL cache + a render concurrency cap so the public
+# endpoint cannot be used to burn CPU unboundedly.
+IMAGE_CACHE_TTL_SECONDS = int(os.getenv("LEADERBOARD_IMAGE_CACHE_SECONDS", "60").strip() or "60")
+_IMAGE_CACHE = {}
+_image_render_semaphore = asyncio.Semaphore(
+    max(1, int(os.getenv("LEADERBOARD_IMAGE_MAX_CONCURRENCY", "2").strip() or "2"))
+)
+
 os.makedirs("templates", exist_ok=True)
 templates = Jinja2Templates(directory="templates")
 
@@ -151,7 +263,17 @@ async def admin_auth_middleware(request: Request, call_next):
     guard = _admin_guard(request)
     if guard is not None:
         return guard
-    return await call_next(request)
+    response = await call_next(request)
+    # Transparent upgrade: an admin still holding the old static cookie gets a
+    # signed, expiring session on their next request.
+    if ADMIN_PASSWORD and request.cookies.get("admin_auth") and not request.cookies.get(SESSION_COOKIE):
+        response.set_cookie(
+            SESSION_COOKIE, _new_session_cookie_value(),
+            httponly=True, max_age=SESSION_TTL_SECONDS, samesite="lax",
+            secure=request.url.scheme == "https",
+        )
+        response.delete_cookie("admin_auth")
+    return response
 
 
 # ─────────────────────────────────────────────────────────────
@@ -164,7 +286,7 @@ async def health_check():
     # awake even when the bot has no message traffic.
     db_alive = False
     try:
-        if db._check_conn():
+        if await run_blocking(db._check_conn):
             c = db.conn.execute("SELECT 1")
             if hasattr(c, "fetchone"):
                 c.fetchone()
@@ -192,6 +314,8 @@ async def ping():
 
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request):
+    if _auth_locked():
+        return HTMLResponse(_locked_page(), status_code=503)
     if not ADMIN_PASSWORD:
         return RedirectResponse(url="/", status_code=302)
     if _is_admin_authenticated(request):
@@ -213,19 +337,63 @@ async def login_page(request: Request):
     """
     return HTMLResponse(html)
 
+# ── Login brute-force protection (per client IP, sliding window) ──
+_LOGIN_MAX_ATTEMPTS = 5
+_LOGIN_WINDOW_SECONDS = 300
+_login_attempts = {}
+_login_lock = threading.Lock()
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _login_throttled(ip: str) -> bool:
+    now = _time.time()
+    with _login_lock:
+        attempts = [t for t in _login_attempts.get(ip, []) if now - t < _LOGIN_WINDOW_SECONDS]
+        _login_attempts[ip] = attempts
+        return len(attempts) >= _LOGIN_MAX_ATTEMPTS
+
+
+def _record_login_failure(ip: str):
+    with _login_lock:
+        _login_attempts.setdefault(ip, []).append(_time.time())
+
+
 @app.post("/login")
-async def login_action(password: str = Form("")):
+async def login_action(request: Request, password: str = Form("")):
+    if _auth_locked():
+        return HTMLResponse(_locked_page(), status_code=503)
     if not ADMIN_PASSWORD:
         return RedirectResponse(url="/", status_code=302)
-    if password == ADMIN_PASSWORD:
+
+    ip = _client_ip(request)
+    if _login_throttled(ip):
+        return RedirectResponse(url="/login?error=throttled", status_code=303)
+
+    if hmac.compare_digest(password, ADMIN_PASSWORD):
+        with _login_lock:
+            _login_attempts.pop(ip, None)
         resp = RedirectResponse(url="/", status_code=303)
-        resp.set_cookie("admin_auth", hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest(), httponly=True, max_age=86400*30, samesite="lax")
+        resp.set_cookie(
+            SESSION_COOKIE, _new_session_cookie_value(),
+            httponly=True, max_age=SESSION_TTL_SECONDS, samesite="lax",
+            secure=request.url.scheme == "https",
+        )
+        resp.delete_cookie("admin_auth")
         return resp
+
+    _record_login_failure(ip)
     return RedirectResponse(url="/login?error=1", status_code=303)
 
 @app.get("/logout")
 async def logout():
     resp = RedirectResponse(url="/login", status_code=302)
+    resp.delete_cookie(SESSION_COOKIE)
     resp.delete_cookie("admin_auth")
     return resp
 
@@ -242,7 +410,7 @@ async def leaderboard_public(request: Request, chat_id: Optional[str] = None, mo
         mode = "overall"
     limit = max(1, min(50, limit))
     offset = max(0, offset)
-    groups = db.get_all_groups()
+    groups = await run_blocking(db.get_all_groups)
     # No chat_id -> show group picker
     if not chat_id:
         page_html = """
@@ -269,12 +437,12 @@ async def leaderboard_public(request: Request, chat_id: Optional[str] = None, mo
             try:
                 from chat_activity import get_today, get_week_start
                 ref_key = get_today() if mode == "today" else get_week_start()
-            except:
+            except Exception:
                 ref_key = None
-        entries = db.get_chat_rankings(chat_id, mode=mode, ref_key=ref_key, limit=limit, offset=offset)
-        total = db.get_chat_total_messages(chat_id, mode=mode, ref_key=ref_key)
-        total_users = db.count_chat_rankings(chat_id, mode=mode, ref_key=ref_key)
-        g = db.get_group(chat_id)
+        entries = await run_blocking(db.get_chat_rankings, chat_id, mode=mode, ref_key=ref_key, limit=limit, offset=offset)
+        total = await run_blocking(db.get_chat_total_messages, chat_id, mode=mode, ref_key=ref_key)
+        total_users = await run_blocking(db.count_chat_rankings, chat_id, mode=mode, ref_key=ref_key)
+        g = await run_blocking(db.get_group, chat_id)
         group_name = g.get("name", "") if g else ""
         max_msg = max((e.get("total_messages", 0) for e in entries), default=0) or 1
         # Only offer the image when there is data to render — otherwise the
@@ -307,14 +475,14 @@ async def dashboard(request: Request, search: Optional[str] = None):
     # Admin protection
     if ADMIN_PASSWORD and not _is_admin_authenticated(request):
         return RedirectResponse(url="/login", status_code=302)
-    config = db.get_config()
-    stats  = db.get_all_stats()
+    config = await run_blocking(db.get_config)
+    stats  = await run_blocking(db.get_all_stats)
 
     if search:
-        users, groups = db.search_items(search)
+        users, groups = await run_blocking(db.search_items, search)
     else:
-        users  = db.get_all_users()
-        groups = db.get_all_groups()
+        users  = await run_blocking(db.get_all_users)
+        groups = await run_blocking(db.get_all_groups)
 
     # Ranking anti-spam live config (DB overrides env)
     try:
@@ -326,14 +494,14 @@ async def dashboard(request: Request, search: Optional[str] = None):
     context = {
         "request":        request,
         "config":         config,
-        "tracking_config": db.get_tracking_config(),
+        "tracking_config": await run_blocking(db.get_tracking_config),
         "rank_spam_config": rank_spam_config,
         "stats":          stats,
         "users":          users,
         "groups":         groups,
         "search_query":   search,
-        "logs":           db.get_recent_logs(50),
-        "warnings_board": db.get_warnings_leaderboard(),
+        "logs":           await run_blocking(db.get_recent_logs, 50),
+        "warnings_board": await run_blocking(db.get_warnings_leaderboard),
     }
     return templates.TemplateResponse(request=request, name="dashboard.html", context=context)
 
@@ -345,8 +513,8 @@ async def dashboard(request: Request, search: Optional[str] = None):
 @app.get("/api/stats")
 async def api_stats():
     try:
-        stats  = db.get_all_stats()
-        config = db.get_config()
+        stats  = await run_blocking(db.get_all_stats)
+        config = await run_blocking(db.get_config)
         stats["is_running"] = config.get("is_running", False)
         stats["bot_alive"]  = False
         if bot_manager.bot and bot_manager.thread and bot_manager.thread.is_alive():
@@ -358,22 +526,22 @@ async def api_stats():
 
 @app.get("/api/logs")
 async def api_logs(limit: int = 50):
-    return db.get_recent_logs(limit)
+    return await run_blocking(db.get_recent_logs, limit)
 
 
 @app.get("/api/groups")
 async def api_groups():
-    return db.get_all_groups()
+    return await run_blocking(db.get_all_groups)
 
 
 @app.get("/api/users")
 async def api_users():
-    return JSONResponse(content=db.get_all_users())
+    return JSONResponse(content=await run_blocking(db.get_all_users))
 
 
 @app.get("/api/warnings")
 async def api_warnings():
-    return JSONResponse(content=db.get_warnings_leaderboard())
+    return JSONResponse(content=await run_blocking(db.get_warnings_leaderboard))
 
 
 
@@ -383,21 +551,28 @@ async def api_warnings():
 
 @app.get("/api/toggle")
 async def toggle_bot_get():
-    """Redirect GET /api/toggle to dashboard (prevents 405 on browser refresh)"""
-    return RedirectResponse(url="/", status_code=302)
+    """GET is a safe read-only probe.
+
+    The auth cookie is SameSite=Lax, so a top-level GET fired by a link or
+    prefetcher is sent WITH credentials — making `GET /api/toggle` an
+    effective cross-site POST that could start/stop the bot. State changes
+    now happen only via POST.
+    """
+    return JSONResponse({"ok": False, "error": "Use POST /api/toggle to start/stop the bot."},
+                        status_code=405)
 
 @app.post("/api/toggle")
 async def toggle_bot():
-    config     = db.get_config()
+    config     = await run_blocking(db.get_config)
     new_status = not config.get("is_running", False)
-    db.update_config("is_running", new_status)
+    await run_blocking(db.update_config, "is_running", new_status)
 
     if new_status:
-        bot_manager.start_bot()
-        db.log_event("🚀 Bot launched via dashboard")
+        await run_blocking(bot_manager.start_bot)
+        await run_blocking(db.log_event, "🚀 Bot launched via dashboard")
     else:
-        bot_manager.stop_bot()
-        db.log_event("🛑 Bot stopped via dashboard")
+        await run_blocking(bot_manager.stop_bot)
+        await run_blocking(db.log_event, "🛑 Bot stopped via dashboard")
 
     return RedirectResponse(url="/", status_code=303)
 
@@ -417,17 +592,17 @@ async def update_settings(
     token            = bot_token.strip()
 
     if token:
-        db.update_config("bot_token", token)
+        await run_blocking(db.update_config, "bot_token", token)
     if owner_username:
-        db.update_config("owner_username", owner_username)
+        await run_blocking(db.update_config, "owner_username", owner_username)
     if support_channel is not None:
-        db.update_config("support_channel", support_channel)
+        await run_blocking(db.update_config, "support_channel", support_channel)
 
-    db.log_event(f"⚙️ Config updated: owner={owner_username} support={support_channel}")
+    await run_blocking(db.log_event, f"⚙️ Config updated: owner={owner_username} support={support_channel}")
 
-    config = db.get_config()
+    config = await run_blocking(db.get_config)
     if config.get("is_running", False):
-        bot_manager.restart_bot()
+        await run_blocking(bot_manager.restart_bot)
 
     return RedirectResponse(url="/?success=SettingsSaved", status_code=303)
 
@@ -439,15 +614,15 @@ async def update_settings_alerts(
     msg_not_admin: str = Form(""),
 ):
     if msg_after_ban:
-        db.update_config("msg_after_ban", msg_after_ban.strip())
+        await run_blocking(db.update_config, "msg_after_ban", msg_after_ban.strip())
     if msg_after_kick:
-        db.update_config("msg_after_kick", msg_after_kick.strip())
+        await run_blocking(db.update_config, "msg_after_kick", msg_after_kick.strip())
     if msg_after_mute:
-        db.update_config("msg_after_mute", msg_after_mute.strip())
+        await run_blocking(db.update_config, "msg_after_mute", msg_after_mute.strip())
     if msg_not_admin:
-        db.update_config("msg_not_admin", msg_not_admin.strip())
+        await run_blocking(db.update_config, "msg_not_admin", msg_not_admin.strip())
         
-    db.log_event("⚙️ Custom moderation alerts updated")
+    await run_blocking(db.log_event, "⚙️ Custom moderation alerts updated")
     
     # Reload bot handlers with new config implicitly (since db.get_config is called on demand in bot_handlers, or if not we should restart. Wait, config is fetched inside handlers so we don't necessarily need to restart. But it's safer to restart to apply it globally immediately if cached, but there's no cache. Let's not restart bot for message changes to avoid disruption, though we could just to be safe. We'll leave it without restart since the bot queries db live.)
     return RedirectResponse(url="/?success=AlertsSaved", status_code=303)
@@ -466,13 +641,13 @@ async def broadcast(
 
     try:
         targets = list(
-            db.get_all_users().keys() if target == "users"
-            else db.get_all_groups().keys()
+            await run_blocking(db.get_all_users).keys() if target == "users"
+            else await run_blocking(db.get_all_groups).keys()
         )
         count = 0
         for tid in targets:
             try:
-                bot_manager.bot.send_message(
+                await run_blocking(bot_manager.bot.send_message, 
                     int(tid),
                     f"📢 <b>BROADCAST</b>\n\n{html.escape(message)}",
                     parse_mode="HTML"
@@ -482,7 +657,7 @@ async def broadcast(
             except Exception:
                 pass
 
-        db.log_event(f"📢 Broadcast sent to {count} {target}")
+        await run_blocking(db.log_event, f"📢 Broadcast sent to {count} {target}")
         return RedirectResponse(url=f"/?success=BroadcastSentTo{count}", status_code=303)
     except Exception as e:
         friendly_error(e)  # Log details without exposing them in the redirect.
@@ -501,21 +676,22 @@ async def scan_group(group_id: str = Form("")):
         raw_id = group_id.strip()
         # Support username resolve
         if raw_id.startswith("@") or not raw_id.replace("-", "").isdigit():
-            chat = bot_manager.bot.get_chat(raw_id)
+            chat = await run_blocking(bot_manager.bot.get_chat, raw_id)
             chat_id = chat.id
         else:
             chat_id = int(raw_id)
-            chat = bot_manager.bot.get_chat(chat_id)
+            chat = await run_blocking(bot_manager.bot.get_chat, chat_id)
 
-        member_count = bot_manager.bot.get_chat_member_count(chat_id)
-        bot_member   = bot_manager.bot.get_chat_member(chat_id, bot_manager.bot.get_me().id)
+        member_count = await run_blocking(bot_manager.bot.get_chat_member_count, chat_id)
+        bot_me       = await run_blocking(bot_manager.bot.get_me)
+        bot_member   = await run_blocking(bot_manager.bot.get_chat_member, chat_id, bot_me.id)
 
-        db.ensure_group(chat_id, name=getattr(chat, 'title', 'Unknown'))
-        db.update_group_setting(chat_id, 'member_count', member_count)
+        await run_blocking(db.ensure_group, chat_id, name=getattr(chat, 'title', 'Unknown'))
+        await run_blocking(db.update_group_setting, chat_id, 'member_count', member_count)
 
         info = (f"Title: {chat.title} | Type: {chat.type} | "
                 f"Members: {member_count} | Bot Status: {bot_member.status}")
-        db.log_event(f"🔍 Scanned: {chat.title} ({chat_id}) — {member_count} members")
+        await run_blocking(db.log_event, f"🔍 Scanned: {chat.title} ({chat_id}) — {member_count} members")
         return RedirectResponse(url=f"/?success=ScanComplete:_{info.replace(' ', '_')}", status_code=303)
     except Exception as e:
         friendly_error(e)  # Log details without exposing them in the redirect.
@@ -540,18 +716,18 @@ async def message_action_api(
 
     try:
         if action == "delete":
-            bot_manager.bot.delete_message(chat_id, msg_id)
+            await run_blocking(bot_manager.bot.delete_message, chat_id, msg_id)
             label = "deleted"
         elif action == "pin":
-            bot_manager.bot.pin_chat_message(chat_id, msg_id)
+            await run_blocking(bot_manager.bot.pin_chat_message, chat_id, msg_id)
             label = "pinned"
         elif action == "unpin":
-            bot_manager.bot.unpin_chat_message(chat_id, msg_id)
+            await run_blocking(bot_manager.bot.unpin_chat_message, chat_id, msg_id)
             label = "unpinned"
         else:
             return JSONResponse({"ok": False, "error": "Invalid action. Use delete/pin/unpin"}, status_code=400)
 
-        db.log_event(f"🔗 Remote {label}: {message_link}")
+        await run_blocking(db.log_event, f"🔗 Remote {label}: {message_link}")
         return JSONResponse({"ok": True, "action": label})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
@@ -563,14 +739,14 @@ async def message_action_api(
 
 @app.post("/api/antispam_toggle")
 async def antispam_toggle_group(chat_id: str = Form("")):
-    group = db.get_group(chat_id.strip())
+    group = await run_blocking(db.get_group, chat_id.strip())
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     # Ensure it's treated as 1/0 for integer columns
     current = group.get("antispam", 0)
     new_status = 1 if not current else 0
-    db.update_group_setting(chat_id.strip(), "antispam", new_status)
-    db.log_event(f"🛡️ Antispam toggled {'ON' if new_status else 'OFF'} for group {chat_id} via dashboard")
+    await run_blocking(db.update_group_setting, chat_id.strip(), "antispam", new_status)
+    await run_blocking(db.log_event, f"🛡️ Antispam toggled {'ON' if new_status else 'OFF'} for group {chat_id} via dashboard")
     return JSONResponse({"ok": True, "antispam": bool(new_status)})
 
 
@@ -588,8 +764,8 @@ async def group_message(
     if not chat_id.strip() or not message.strip():
         return JSONResponse({"ok": False, "error": "chat_id and message are required"}, status_code=400)
     try:
-        bot_manager.bot.send_message(int(chat_id.strip()), html.escape(message.strip()), parse_mode="HTML")
-        db.log_event(f"📨 Direct message sent to group {chat_id}")
+        await run_blocking(bot_manager.bot.send_message, int(chat_id.strip()), html.escape(message.strip()), parse_mode="HTML")
+        await run_blocking(db.log_event, f"📨 Direct message sent to group {chat_id}")
         return JSONResponse({"ok": True})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
@@ -611,7 +787,7 @@ async def sync_data():
     if not bot_manager.bot:
         return RedirectResponse(url="/?error=BotNotRunning", status_code=303)
     try:
-        groups = list(db.get_all_groups().keys())
+        groups = list(await run_blocking(db.get_all_groups).keys())
     except Exception as e:
         friendly_error(e)  # Log details without exposing them in the redirect.
         return RedirectResponse(url="/?error=SyncFailed", status_code=303)
@@ -629,8 +805,8 @@ async def sync_data():
                 queued += 1
         except Exception as e:
             failures.append(str(gid))
-            db.log_event(f"⚠️ Bulk sync failed ({gid}): {str(e)[:80]}")
-    db.log_event(f"🧠 Bulk sync queued — {queued} group(s), {already} already running, {len(failures)} failed")
+            await run_blocking(db.log_event, f"⚠️ Bulk sync failed ({gid}): {str(e)[:80]}")
+    await run_blocking(db.log_event, f"🧠 Bulk sync queued — {queued} group(s), {already} already running, {len(failures)} failed")
     if failures and queued == 0:
         return RedirectResponse(url="/?error=SyncFailed:SomeGroupsFailedToQueue", status_code=303)
     return RedirectResponse(url="/?success=BulkSyncStarted", status_code=303)
@@ -653,11 +829,11 @@ async def manual_add(
 
     try:
         if type == "user":
-            db.ensure_user(id.strip(), name=name or "Unknown")
-            db.log_event(f"➕ Manually added user {id} ({name})")
+            await run_blocking(db.ensure_user, id.strip(), name=name or "Unknown")
+            await run_blocking(db.log_event, f"➕ Manually added user {id} ({name})")
         elif type == "group":
-            db.ensure_group(id.strip(), name=name or "Unknown Group")
-            db.log_event(f"➕ Manually added group {id} ({name})")
+            await run_blocking(db.ensure_group, id.strip(), name=name or "Unknown Group")
+            await run_blocking(db.log_event, f"➕ Manually added group {id} ({name})")
         else:
             return RedirectResponse(url="/?error=InvalidType", status_code=303)
         return RedirectResponse(url="/?success=AddedManually", status_code=303)
@@ -677,11 +853,11 @@ async def delete_entry(
 ):
     try:
         if type == "user":
-            db.delete_user(id)
-            db.log_event(f"🗑️ Deleted user {id}")
+            await run_blocking(db.delete_user, id)
+            await run_blocking(db.log_event, f"🗑️ Deleted user {id}")
         elif type == "group":
-            db.delete_group(id)
-            db.log_event(f"🗑️ Deleted group {id}")
+            await run_blocking(db.delete_group, id)
+            await run_blocking(db.log_event, f"🗑️ Deleted group {id}")
         return RedirectResponse(url="/?success=DeletedSuccessfully", status_code=303)
     except Exception as e:
         friendly_error(e)  # Log details without exposing them in the redirect.
@@ -695,8 +871,8 @@ async def delete_entry(
 @app.post("/api/reset_warnings")
 async def reset_warnings(user_id: str = Form("")):
     try:
-        db.warn_reset_user(user_id.strip())
-        db.log_event(f"🔄 Warnings reset for user {user_id}")
+        await run_blocking(db.warn_reset_user, user_id.strip())
+        await run_blocking(db.log_event, f"🔄 Warnings reset for user {user_id}")
         return RedirectResponse(url="/?success=WarningsReset", status_code=303)
     except Exception as e:
         friendly_error(e)  # Log details without exposing them in the redirect.
@@ -709,8 +885,8 @@ async def reset_warnings(user_id: str = Form("")):
 
 @app.post("/api/clear_logs")
 async def clear_logs():
-    db.clear_logs()
-    db.log_event("🧹 Logs cleared by admin")
+    await run_blocking(db.clear_logs)
+    await run_blocking(db.log_event, "🧹 Logs cleared by admin")
     return RedirectResponse(url="/?success=LogsCleared", status_code=303)
 
 
@@ -740,27 +916,27 @@ async def remote_action(
 
     try:
         if action == "ban":
-            bot_manager.bot.ban_chat_member(chat_id, target_id_val)
+            await run_blocking(bot_manager.bot.ban_chat_member, chat_id, target_id_val)
             label = "banned"
-            db.log_event(f"🔨 Remote ban: user {target_id_val} in group {chat_id}")
+            await run_blocking(db.log_event, f"🔨 Remote ban: user {target_id_val} in group {chat_id}")
         elif action == "unban":
-            bot_manager.bot.unban_chat_member(chat_id, target_id_val, only_if_banned=True)
+            await run_blocking(bot_manager.bot.unban_chat_member, chat_id, target_id_val, only_if_banned=True)
             label = "unbanned"
-            db.log_event(f"🕊️ Remote unban: user {target_id_val} in group {chat_id}")
+            await run_blocking(db.log_event, f"🕊️ Remote unban: user {target_id_val} in group {chat_id}")
         elif action == "kick":
-            bot_manager.bot.ban_chat_member(chat_id, target_id_val)
-            bot_manager.bot.unban_chat_member(chat_id, target_id_val)
+            await run_blocking(bot_manager.bot.ban_chat_member, chat_id, target_id_val)
+            await run_blocking(bot_manager.bot.unban_chat_member, chat_id, target_id_val)
             label = "kicked"
-            db.log_event(f"👢 Remote kick: user {target_id_val} in group {chat_id}")
+            await run_blocking(db.log_event, f"👢 Remote kick: user {target_id_val} in group {chat_id}")
         elif action == "mute":
-            bot_manager.bot.restrict_chat_member(
+            await run_blocking(bot_manager.bot.restrict_chat_member, 
                 chat_id, target_id_val,
                 permissions=tg_types.ChatPermissions(can_send_messages=False)
             )
             label = "muted"
-            db.log_event(f"🔇 Remote mute: user {target_id_val} in group {chat_id}")
+            await run_blocking(db.log_event, f"🔇 Remote mute: user {target_id_val} in group {chat_id}")
         elif action == "unmute":
-            bot_manager.bot.restrict_chat_member(
+            await run_blocking(bot_manager.bot.restrict_chat_member, 
                 chat_id, target_id_val,
                 permissions=tg_types.ChatPermissions(
                     can_send_messages=True, can_send_audios=True, can_send_documents=True,
@@ -770,48 +946,50 @@ async def remote_action(
                 )
             )
             label = "unmuted"
-            db.log_event(f"🔊 Remote unmute: user {target_id_val} in group {chat_id}")
+            await run_blocking(db.log_event, f"🔊 Remote unmute: user {target_id_val} in group {chat_id}")
         elif action == "warn":
-            group = db.get_group(chat_id) or {}
+            group = await run_blocking(db.get_group, chat_id) or {}
             limit = int(group.get("max_warnings", 3) or 3)
             warn_time = int(group.get("warn_time", 0) or 0)
-            warnings = db.warn_add(chat_id, target_id_val, "Remote dashboard warn", None, warn_time)
+            warnings = await run_blocking(db.warn_add, chat_id, target_id_val, "Remote dashboard warn", None, warn_time)
             label = f"warned ({warnings}/{limit})"
             if warnings >= limit:
-                bot_manager.bot.ban_chat_member(chat_id, target_id_val)
-                db.warn_reset_user(target_id_val)
+                await run_blocking(bot_manager.bot.ban_chat_member, chat_id, target_id_val)
+                # Punishment happened in THIS group — clear only this group's
+                # warnings (the user's other groups keep their history).
+                await run_blocking(db.warn_reset_chat, chat_id, target_id_val)
                 label = f"banned ({limit} warnings)"
-            db.log_event(f"⚠️ Remote warn: user {target_id_val} in group {chat_id}")
+            await run_blocking(db.log_event, f"⚠️ Remote warn: user {target_id_val} in group {chat_id}")
         elif action == "promote":
-            bot_manager.bot.promote_chat_member(chat_id, target_id_val,
+            await run_blocking(bot_manager.bot.promote_chat_member, chat_id, target_id_val,
                 can_change_info=True, can_post_messages=True, can_edit_messages=True,
                 can_delete_messages=True, can_invite_users=True, can_restrict_members=True,
                 can_pin_messages=True, can_promote_members=False)
             label = "promoted to admin"
-            db.log_event(f"⏫ Remote promote: user {target_id_val} in group {chat_id}")
+            await run_blocking(db.log_event, f"⏫ Remote promote: user {target_id_val} in group {chat_id}")
         elif action == "demote":
-            bot_manager.bot.promote_chat_member(chat_id, target_id_val,
+            await run_blocking(bot_manager.bot.promote_chat_member, chat_id, target_id_val,
                 can_change_info=False, can_post_messages=False, can_edit_messages=False,
                 can_delete_messages=False, can_invite_users=False, can_restrict_members=False,
                 can_pin_messages=False, can_promote_members=False)
             label = "demoted from admin"
-            db.log_event(f"⏬ Remote demote: user {target_id_val} in group {chat_id}")
+            await run_blocking(db.log_event, f"⏬ Remote demote: user {target_id_val} in group {chat_id}")
         elif action == "gban":
-            db.global_ban_user(target_id_val, reason="Global banned via Dashboard")
+            await run_blocking(db.global_ban_user, target_id_val, reason="Global banned via Dashboard")
             label = "global banned across all tracked groups"
-            db.log_event(f"🔨 Global Ban: user {target_id_val}")
+            await run_blocking(db.log_event, f"🔨 Global Ban: user {target_id_val}")
         elif action == "ungban":
-            db.global_unban_user(target_id_val)
+            await run_blocking(db.global_unban_user, target_id_val)
             label = "global unbanned"
-            db.log_event(f"🕊️ Global Unban: user {target_id_val}")
+            await run_blocking(db.log_event, f"🕊️ Global Unban: user {target_id_val}")
         elif action == "repup":
-            rep = db.update_reputation(target_id_val, 1)
+            rep = await run_blocking(db.update_reputation, target_id_val, 1)
             label = f"reputation increased to {rep}"
-            db.log_event(f"⭐ Reputation (+1): user {target_id_val}")
+            await run_blocking(db.log_event, f"⭐ Reputation (+1): user {target_id_val}")
         elif action == "repdown":
-            rep = db.update_reputation(target_id_val, -1)
+            rep = await run_blocking(db.update_reputation, target_id_val, -1)
             label = f"reputation decreased to {rep}"
-            db.log_event(f"📉 Reputation (-1): user {target_id_val}")
+            await run_blocking(db.log_event, f"📉 Reputation (-1): user {target_id_val}")
         else:
             return JSONResponse({"ok": False, "error": "Invalid action"}, status_code=400)
 
@@ -826,13 +1004,13 @@ async def remote_action(
 
 @app.post("/api/antilink_toggle")
 async def antilink_toggle_group(chat_id: str = Form("")):
-    group = db.get_group(chat_id.strip())
+    group = await run_blocking(db.get_group, chat_id.strip())
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     current = group.get("antispam_auto_delete_links", 0)
     new_status = 1 if not current else 0
-    db.update_group_setting(chat_id.strip(), "antispam_auto_delete_links", new_status)
-    db.log_event(f"🛡️ Anti-Link toggled {'ON' if new_status else 'OFF'} for group {chat_id} via dashboard")
+    await run_blocking(db.update_group_setting, chat_id.strip(), "antispam_auto_delete_links", new_status)
+    await run_blocking(db.log_event, f"🛡️ Anti-Link toggled {'ON' if new_status else 'OFF'} for group {chat_id} via dashboard")
     return JSONResponse({"ok": True, "antilink": bool(new_status)})
 
 
@@ -842,26 +1020,26 @@ async def antilink_toggle_group(chat_id: str = Form("")):
 
 @app.post("/api/keyword_alert/toggle")
 async def keyword_alert_toggle(chat_id: str = Form("")):
-    group = db.get_group(chat_id.strip())
+    group = await run_blocking(db.get_group, chat_id.strip())
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     current = group.get("keyword_alert", 0)
     new_status = 1 if not current else 0
-    db.update_group_setting(chat_id.strip(), "keyword_alert", new_status)
-    db.log_event(f"🚨 Keyword Alert toggled {'ON' if new_status else 'OFF'} for group {chat_id} via dashboard")
+    await run_blocking(db.update_group_setting, chat_id.strip(), "keyword_alert", new_status)
+    await run_blocking(db.log_event, f"🚨 Keyword Alert toggled {'ON' if new_status else 'OFF'} for group {chat_id} via dashboard")
     return JSONResponse({"ok": True, "keyword_alert": bool(new_status)})
 
 
 @app.post("/api/keyword_alert/words")
 async def keyword_alert_words(chat_id: str = Form(""), words: str = Form("")):
-    group = db.get_group(chat_id.strip())
+    group = await run_blocking(db.get_group, chat_id.strip())
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     clean = ",".join([w.strip() for w in words.split(",") if w.strip()][:20])
     if not clean:
         return JSONResponse({"ok": False, "error": "No valid keywords"}, status_code=400)
-    db.update_group_setting(chat_id.strip(), "keyword_alert_words", clean)
-    db.log_event(f"🚨 Keyword Alert words updated for {chat_id}: {clean}")
+    await run_blocking(db.update_group_setting, chat_id.strip(), "keyword_alert_words", clean)
+    await run_blocking(db.log_event, f"🚨 Keyword Alert words updated for {chat_id}: {clean}")
     return JSONResponse({"ok": True, "words": clean})
 
 
@@ -874,19 +1052,19 @@ async def lock_toggle(chat_id: str = Form(""), lock_type: str = Form("")):
     valid = {"lock_sticker","lock_animation","lock_media","lock_url","lock_forward","lock_inline","lock_poll","lock_game","lock_chat_off"}
     if lock_type not in valid:
         return JSONResponse({"ok": False, "error": "Invalid lock type"}, status_code=400)
-    group = db.get_group(chat_id.strip())
+    group = await run_blocking(db.get_group, chat_id.strip())
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     current = group.get(lock_type, 0)
     new_status = 1 if not current else 0
-    db.update_group_setting(chat_id.strip(), lock_type, new_status)
-    db.log_event(f"🔒 {lock_type} toggled {'ON' if new_status else 'OFF'} for {chat_id} via dashboard")
+    await run_blocking(db.update_group_setting, chat_id.strip(), lock_type, new_status)
+    await run_blocking(db.log_event, f"🔒 {lock_type} toggled {'ON' if new_status else 'OFF'} for {chat_id} via dashboard")
     return JSONResponse({"ok": True, lock_type: bool(new_status), "value": bool(new_status)})
 
 
 @app.get("/api/lock/status")
 async def lock_status(chat_id: str):
-    group = db.get_group(chat_id.strip())
+    group = await run_blocking(db.get_group, chat_id.strip())
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     locks = {k: bool(group.get(k, 0)) for k in ["lock_sticker","lock_animation","lock_media","lock_url","lock_forward","lock_inline","lock_poll","lock_game","lock_chat_off","tictactoe"]}
@@ -899,8 +1077,8 @@ async def lock_status(chat_id: str):
 
 @app.get("/api/active_moderation")
 async def active_moderation():
-    mutes = db.get_all_active_mutes()
-    bans = db.get_all_active_bans()
+    mutes = await run_blocking(db.get_all_active_mutes)
+    bans = await run_blocking(db.get_all_active_bans)
     return JSONResponse({"mutes": mutes, "bans": bans})
 
 
@@ -911,7 +1089,7 @@ async def unmute_user_api(chat_id: str = Form(""), user_id: str = Form("")):
     try:
         cid = int(chat_id.strip())
         uid = int(user_id.strip())
-        bot_manager.bot.restrict_chat_member(
+        await run_blocking(bot_manager.bot.restrict_chat_member, 
             cid, uid,
             permissions=tg_types.ChatPermissions(
                 can_send_messages=True, can_send_audios=True, can_send_documents=True,
@@ -920,8 +1098,8 @@ async def unmute_user_api(chat_id: str = Form(""), user_id: str = Form("")):
                 can_send_other_messages=True, can_add_web_page_previews=True
             )
         )
-        db.unmute_user(cid, uid)
-        db.log_event(f"🔊 Remotely unmuted user {uid} in group {cid} via dashboard")
+        await run_blocking(db.unmute_user, cid, uid)
+        await run_blocking(db.log_event, f"🔊 Remotely unmuted user {uid} in group {cid} via dashboard")
         return JSONResponse({"ok": True})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
@@ -934,9 +1112,9 @@ async def unban_user_api(chat_id: str = Form(""), user_id: str = Form("")):
     try:
         cid = int(chat_id.strip())
         uid = int(user_id.strip())
-        bot_manager.bot.unban_chat_member(cid, uid)
-        db.unban_user(cid, uid)
-        db.log_event(f"🕊️ Remotely unbanned user {uid} in group {cid} via dashboard")
+        await run_blocking(bot_manager.bot.unban_chat_member, cid, uid)
+        await run_blocking(db.unban_user, cid, uid)
+        await run_blocking(db.log_event, f"🕊️ Remotely unbanned user {uid} in group {cid} via dashboard")
         return JSONResponse({"ok": True})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
@@ -952,14 +1130,14 @@ async def add_bad_word_api(chat_id: str = Form(""), word: str = Form("")):
     w = word.strip().lower()
     if not cid or not w:
         return JSONResponse({"ok": False, "error": "chat_id and word are required"}, status_code=400)
-    group = db.get_group(cid)
+    group = await run_blocking(db.get_group, cid)
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     bad_words = group.get("bad_words", [])
     if w not in bad_words:
         bad_words.append(w)
-        db.update_group_setting(cid, "bad_words", bad_words)
-        db.log_event(f"🤬 Added bad word '{w}' to group {cid} via dashboard")
+        await run_blocking(db.update_group_setting, cid, "bad_words", bad_words)
+        await run_blocking(db.log_event, f"🤬 Added bad word '{w}' to group {cid} via dashboard")
     return JSONResponse({"ok": True, "bad_words": bad_words})
 
 
@@ -969,14 +1147,14 @@ async def delete_bad_word_api(chat_id: str = Form(""), word: str = Form("")):
     w = word.strip().lower()
     if not cid or not w:
         return JSONResponse({"ok": False, "error": "chat_id and word are required"}, status_code=400)
-    group = db.get_group(cid)
+    group = await run_blocking(db.get_group, cid)
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     bad_words = group.get("bad_words", [])
     if w in bad_words:
         bad_words.remove(w)
-        db.update_group_setting(cid, "bad_words", bad_words)
-        db.log_event(f"🤬 Removed bad word '{w}' from group {cid} via dashboard")
+        await run_blocking(db.update_group_setting, cid, "bad_words", bad_words)
+        await run_blocking(db.log_event, f"🤬 Removed bad word '{w}' from group {cid} via dashboard")
     return JSONResponse({"ok": True, "bad_words": bad_words})
 
 
@@ -987,13 +1165,13 @@ async def add_filter_api(chat_id: str = Form(""), trigger: str = Form(""), text:
     txt = text.strip()
     if not cid or not trig or not txt:
         return JSONResponse({"ok": False, "error": "chat_id, trigger and text are required"}, status_code=400)
-    group = db.get_group(cid)
+    group = await run_blocking(db.get_group, cid)
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     filters = group.get("filters", {})
     filters[trig] = {"type": "text", "text": txt}
-    db.update_group_setting(cid, "filters", filters)
-    db.log_event(f"🔍 Added auto-reply filter '{trig}' to group {cid} via dashboard")
+    await run_blocking(db.update_group_setting, cid, "filters", filters)
+    await run_blocking(db.log_event, f"🔍 Added auto-reply filter '{trig}' to group {cid} via dashboard")
     return JSONResponse({"ok": True, "filters": filters})
 
 
@@ -1003,14 +1181,14 @@ async def delete_filter_api(chat_id: str = Form(""), trigger: str = Form("")):
     trig = trigger.strip().lower()
     if not cid or not trig:
         return JSONResponse({"ok": False, "error": "chat_id and trigger are required"}, status_code=400)
-    group = db.get_group(cid)
+    group = await run_blocking(db.get_group, cid)
     if not group:
         return JSONResponse({"ok": False, "error": "Group not found"}, status_code=404)
     filters = group.get("filters", {})
     if trig in filters:
         del filters[trig]
-        db.update_group_setting(cid, "filters", filters)
-        db.log_event(f"🔍 Removed auto-reply filter '{trig}' from group {cid} via dashboard")
+        await run_blocking(db.update_group_setting, cid, "filters", filters)
+        await run_blocking(db.log_event, f"🔍 Removed auto-reply filter '{trig}' from group {cid} via dashboard")
     return JSONResponse({"ok": True, "filters": filters})
 
 
@@ -1028,15 +1206,15 @@ async def group_lock(
     try:
         cid = int(chat_id.strip())
         if action == "lock":
-            bot_manager.bot.set_chat_permissions(cid, tg_types.ChatPermissions(can_send_messages=False))
-            db.log_event(f"🔒 Remote lock: group {cid}")
+            await run_blocking(bot_manager.bot.set_chat_permissions, cid, tg_types.ChatPermissions(can_send_messages=False))
+            await run_blocking(db.log_event, f"🔒 Remote lock: group {cid}")
             return JSONResponse({"ok": True, "action": "locked"})
         elif action == "unlock":
-            bot_manager.bot.set_chat_permissions(cid, tg_types.ChatPermissions(
+            await run_blocking(bot_manager.bot.set_chat_permissions, cid, tg_types.ChatPermissions(
                 can_send_messages=True, can_send_media_messages=True,
                 can_send_other_messages=True, can_add_web_page_previews=True
             ))
-            db.log_event(f"🔓 Remote unlock: group {cid}")
+            await run_blocking(db.log_event, f"🔓 Remote unlock: group {cid}")
             return JSONResponse({"ok": True, "action": "unlocked"})
         else:
             return JSONResponse({"ok": False, "error": "Use lock or unlock"}, status_code=400)
@@ -1053,8 +1231,8 @@ async def edit_group_title(chat_id: str = Form(""), title: str = Form("")):
     if not bot_manager.bot:
         return JSONResponse({"ok": False, "error": "Bot not running"}, status_code=400)
     try:
-        bot_manager.bot.set_chat_title(int(chat_id.strip()), title.strip())
-        db.log_event(f"📝 Group title updated for {chat_id}: {title}")
+        await run_blocking(bot_manager.bot.set_chat_title, int(chat_id.strip()), title.strip())
+        await run_blocking(db.log_event, f"📝 Group title updated for {chat_id}: {title}")
         return JSONResponse({"ok": True})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
@@ -1064,8 +1242,8 @@ async def edit_group_description(chat_id: str = Form(""), description: str = For
     if not bot_manager.bot:
         return JSONResponse({"ok": False, "error": "Bot not running"}, status_code=400)
     try:
-        bot_manager.bot.set_chat_description(int(chat_id.strip()), description.strip())
-        db.log_event(f"📝 Group description updated for {chat_id}")
+        await run_blocking(bot_manager.bot.set_chat_description, int(chat_id.strip()), description.strip())
+        await run_blocking(db.log_event, f"📝 Group description updated for {chat_id}")
         return JSONResponse({"ok": True})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
@@ -1075,7 +1253,7 @@ async def get_group_link(chat_id: str):
     if not bot_manager.bot:
         return JSONResponse({"ok": False, "error": "Bot not running"}, status_code=400)
     try:
-        chat = bot_manager.bot.get_chat(int(chat_id.strip()))
+        chat = await run_blocking(bot_manager.bot.get_chat, int(chat_id.strip()))
         link = chat.invite_link or "No public link"
         return JSONResponse({"ok": True, "link": link})
     except Exception as e:
@@ -1086,8 +1264,8 @@ async def create_group_link(chat_id: str = Form("")):
     if not bot_manager.bot:
         return JSONResponse({"ok": False, "error": "Bot not running"}, status_code=400)
     try:
-        link = bot_manager.bot.export_chat_invite_link(int(chat_id.strip()))
-        db.log_event(f"🔗 New invite link created for {chat_id}")
+        link = await run_blocking(bot_manager.bot.export_chat_invite_link, int(chat_id.strip()))
+        await run_blocking(db.log_event, f"🔗 New invite link created for {chat_id}")
         return JSONResponse({"ok": True, "link": link})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
@@ -1117,7 +1295,7 @@ async def download_database():
 @app.get("/api/messages/chats")
 async def api_message_chats():
     from message_log import serialize_message, format_sent_at, iso_utc
-    rows = db.list_message_conversations(limit=5000)
+    rows = await run_blocking(db.list_message_conversations, limit=5000)
     chats = {}
     for r in rows:
         chats[str(r["chat_id"])] = {
@@ -1135,7 +1313,7 @@ async def api_message_chats():
     # Every group and user the bot knows about in the database, even when no
     # message has been captured for them yet (shown with an empty chat).
     try:
-        for gid, g in (db.get_all_groups() or {}).items():
+        for gid, g in (await run_blocking(db.get_all_groups) or {}).items():
             key = str(gid)
             if key in chats:
                 continue
@@ -1145,7 +1323,7 @@ async def api_message_chats():
                 "last_user": None, "last_text": "", "last_type": None,
                 "last_at": "", "last_at_local": "",
             }
-        for uid, u in (db.get_all_users() or {}).items():
+        for uid, u in (await run_blocking(db.get_all_users) or {}).items():
             key = str(uid)
             if key in chats:
                 continue
@@ -1169,7 +1347,7 @@ async def api_message_chats():
 async def api_messages(chat_id: str, before: Optional[int] = None, limit: int = 200, q: Optional[str] = None):
     from message_log import serialize_message
     limit = max(1, min(int(limit or 200), 500))
-    rows, has_more = db.get_chat_messages(chat_id, before_id=before, limit=limit, search=(q or "").strip() or None)
+    rows, has_more = await run_blocking(db.get_chat_messages, chat_id, before_id=before, limit=limit, search=(q or "").strip() or None)
     return {
         "ok": True,
         "messages": [serialize_message(r) for r in rows],
@@ -1183,7 +1361,7 @@ async def api_messages_export(chat_id: str, format: str = "txt"):
     fmt = (format or "txt").lower()
     if fmt not in ("txt", "json", "csv"):
         return JSONResponse({"ok": False, "error": "format must be txt, json or csv"}, status_code=400)
-    rows = db.iter_chat_messages_for_export(chat_id)
+    rows = await run_blocking(db.iter_chat_messages_for_export, chat_id)
     title = rows[-1]["chat_title"] if rows else ""
     data, media_type, ext = build_export(rows, fmt, chat_title=title, chat_id=str(chat_id))
     from message_log import safe_filename
@@ -1213,7 +1391,7 @@ async def api_sync_status():
 @app.get("/api/sync_jobs")
 async def api_sync_jobs(chat_id: Optional[str] = None, limit: int = 50):
     from database import db
-    return {"jobs": db.get_sync_jobs(limit=limit, chat_id=chat_id)}
+    return {"jobs": await run_blocking(db.get_sync_jobs, limit=limit, chat_id=chat_id)}
 
 
 @app.post("/api/sync_group")
@@ -1240,44 +1418,44 @@ async def api_sync_group(chat_id: str = Form("")):
 
 @app.get("/api/tracking/status")
 async def tracking_status():
-    return JSONResponse(db.get_tracking_config())
+    return JSONResponse(await run_blocking(db.get_tracking_config))
 
 @app.post("/api/tracking/destination")
 async def set_tracking_destination(dest_id: str = Form("")):
-    db.set_tracking_destination(dest_id.strip())
-    db.log_event(f"👁️ Tracking destination set to {dest_id}")
+    await run_blocking(db.set_tracking_destination, dest_id.strip())
+    await run_blocking(db.log_event, f"👁️ Tracking destination set to {dest_id}")
     return RedirectResponse(url="/?success=TrackingDestinationUpdated", status_code=303)
 
 @app.post("/api/tracking/add_user")
 async def add_tracked_user(user_id: str = Form("")):
     uid = user_id.strip()
     if uid:
-        db.add_tracked_user(uid)
-        db.log_event(f"👁️ Started tracking user: {uid}")
+        await run_blocking(db.add_tracked_user, uid)
+        await run_blocking(db.log_event, f"👁️ Started tracking user: {uid}")
     return RedirectResponse(url="/?success=UserTracked", status_code=303)
 
 @app.post("/api/tracking/remove_user")
 async def remove_tracked_user(user_id: str = Form("")):
     uid = user_id.strip()
     if uid:
-        db.remove_tracked_user(uid)
-        db.log_event(f"👁️ Stopped tracking user: {uid}")
+        await run_blocking(db.remove_tracked_user, uid)
+        await run_blocking(db.log_event, f"👁️ Stopped tracking user: {uid}")
     return RedirectResponse(url="/?success=UserTrackingStopped", status_code=303)
 
 @app.post("/api/tracking/add_group")
 async def add_tracked_group(group_id: str = Form("")):
     gid = group_id.strip()
     if gid:
-        db.add_tracked_group(gid)
-        db.log_event(f"👁️ Started tracking group: {gid}")
+        await run_blocking(db.add_tracked_group, gid)
+        await run_blocking(db.log_event, f"👁️ Started tracking group: {gid}")
     return RedirectResponse(url="/?success=GroupTracked", status_code=303)
 
 @app.post("/api/tracking/remove_group")
 async def remove_tracked_group(group_id: str = Form("")):
     gid = group_id.strip()
     if gid:
-        db.remove_tracked_group(gid)
-        db.log_event(f"👁️ Stopped tracking group: {gid}")
+        await run_blocking(db.remove_tracked_group, gid)
+        await run_blocking(db.log_event, f"👁️ Stopped tracking group: {gid}")
     return RedirectResponse(url="/?success=GroupTrackingStopped", status_code=303)
 
 
@@ -1304,24 +1482,24 @@ async def update_rank_spam(
         # Validate and clamp
         try:
             max_v = int(rank_spam_max.strip())
-        except:
+        except Exception:
             max_v = 4
         try:
             win_v = float(rank_spam_window.strip())
-        except:
+        except Exception:
             win_v = 4.0
         try:
             cd_v = int(rank_spam_cooldown.strip())
-        except:
+        except Exception:
             cd_v = 600
         max_v = max(2, min(20, max_v))
         win_v = max(1.0, min(60.0, win_v))
         cd_v = max(30, min(3600, cd_v))
 
-        db.update_config("rank_spam_max", max_v)
-        db.update_config("rank_spam_window", win_v)
-        db.update_config("rank_spam_cooldown", cd_v)
-        db.log_event(f"🛡️ Ranking anti-spam updated: {max_v} msgs / {win_v:g}s -> {cd_v//60}min cooldown via dashboard")
+        await run_blocking(db.update_config, "rank_spam_max", max_v)
+        await run_blocking(db.update_config, "rank_spam_window", win_v)
+        await run_blocking(db.update_config, "rank_spam_cooldown", cd_v)
+        await run_blocking(db.log_event, f"🛡️ Ranking anti-spam updated: {max_v} msgs / {win_v:g}s -> {cd_v//60}min cooldown via dashboard")
         return RedirectResponse(url="/?success=RankSpamUpdated", status_code=303)
     except Exception as e:
         friendly_error(e)  # Log details without exposing them in the redirect.
@@ -1347,11 +1525,11 @@ async def api_rankings(chat_id: str, mode: str = "overall", limit: int = 10, off
             try:
                 from chat_activity import get_today, get_week_start
                 ref_key = get_today() if mode == "today" else get_week_start()
-            except:
+            except Exception:
                 ref_key = None
-        entries = db.get_chat_rankings(chat_id, mode=mode, ref_key=ref_key, limit=limit, offset=offset)
-        total = db.get_chat_total_messages(chat_id, mode=mode, ref_key=ref_key)
-        total_users = db.count_chat_rankings(chat_id, mode=mode, ref_key=ref_key)
+        entries = await run_blocking(db.get_chat_rankings, chat_id, mode=mode, ref_key=ref_key, limit=limit, offset=offset)
+        total = await run_blocking(db.get_chat_total_messages, chat_id, mode=mode, ref_key=ref_key)
+        total_users = await run_blocking(db.count_chat_rankings, chat_id, mode=mode, ref_key=ref_key)
         return JSONResponse({"ok": True, "entries": entries, "total": total, "total_users": total_users, "mode": mode})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
@@ -1359,32 +1537,64 @@ async def api_rankings(chat_id: str, mode: str = "overall", limit: int = 10, off
 
 @app.get("/api/rankings/image")
 async def api_rankings_image(chat_id: str, mode: str = "overall"):
-    """Return leaderboard PNG image for a group (dashboard preview)."""
-    try:
-        mode = mode.strip().lower()
-        if mode not in ("overall", "today", "week"):
-            mode = "overall"
-        ref_key = None
-        if mode != "overall":
-            try:
-                from chat_activity import get_today, get_week_start
-                ref_key = get_today() if mode == "today" else get_week_start()
-            except:
-                ref_key = None
-        entries = db.get_chat_rankings(chat_id, mode=mode, ref_key=ref_key, limit=10, offset=0)
-        total = db.get_chat_total_messages(chat_id, mode=mode, ref_key=ref_key)
-        # Get group title
-        g = db.get_group(chat_id)
-        title = g.get("name", "") if g else ""
-        from chat_activity import generate_leaderboard_image
-        label = mode.capitalize()
-        img_bytes = generate_leaderboard_image(entries, label.upper(), title, total_msgs=total)
-        if img_bytes is None:
-            return JSONResponse({"ok": False, "error": "No data to generate image"}, status_code=404)
-        return Response(content=img_bytes, media_type="image/png", headers={"Content-Disposition": f'inline; filename="leaderboard_{chat_id}_{mode}.png"'})
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
+    """Return leaderboard PNG image for a group (dashboard preview + public page).
 
+    Public by design (it is embedded in the no-auth leaderboard), which made it
+    a CPU-exhaustion vector: every request re-ran ranking queries AND rendered
+    a fresh Pillow image. Results are now cached briefly and the render runs on
+    the threadpool (never on the event loop); clients may cache for 60s.
+    """
+    mode = (mode or "overall").strip().lower()
+    if mode not in ("overall", "today", "week"):
+        mode = "overall"
+    cache_key = (str(chat_id), mode)
+    now = _time.time()
+    cached = _IMAGE_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        return Response(
+            content=cached[1], media_type="image/png",
+            headers={
+                "Cache-Control": "public, max-age=60",
+                "X-Cache": "HIT",
+                "Content-Disposition": f'inline; filename="leaderboard_{chat_id}_{mode}.png"',
+            },
+        )
+
+    async with _image_render_semaphore:
+        try:
+            ref_key = None
+            if mode != "overall":
+                try:
+                    from chat_activity import get_today, get_week_start
+                    ref_key = get_today() if mode == "today" else get_week_start()
+                except Exception:
+                    ref_key = None
+            entries = await run_blocking(db.get_chat_rankings, chat_id, mode=mode, ref_key=ref_key, limit=10, offset=0)
+            total = await run_blocking(db.get_chat_total_messages, chat_id, mode=mode, ref_key=ref_key)
+            g = await run_blocking(db.get_group, chat_id)
+            title = g.get("name", "") if g else ""
+
+            def _render():
+                from chat_activity import generate_leaderboard_image
+                return generate_leaderboard_image(entries, mode.upper(), title, total_msgs=total)
+
+            img_bytes = await run_blocking(_render)
+            if img_bytes is None:
+                return JSONResponse({"ok": False, "error": "No data to generate image"}, status_code=404)
+
+            if len(_IMAGE_CACHE) > 200:      # bounded cache
+                _IMAGE_CACHE.clear()
+            _IMAGE_CACHE[cache_key] = (now + IMAGE_CACHE_TTL_SECONDS, img_bytes)
+            return Response(
+                content=img_bytes, media_type="image/png",
+                headers={
+                    "Cache-Control": "public, max-age=60",
+                    "X-Cache": "MISS",
+                    "Content-Disposition": f'inline; filename="leaderboard_{chat_id}_{mode}.png"',
+                },
+            )
+        except Exception as e:
+            return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))

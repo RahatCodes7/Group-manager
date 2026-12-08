@@ -86,3 +86,36 @@ The Telegram Bot API cannot enumerate the full membership of a group. The
 bot registers exactly the members it sees via `chat_member` /
 `new_chat_members` / `left_chat_member` events, and keeps that list in sync.
 It never claims to have imported every member of a group.
+
+## 🔒 Security checklist (do these on every public deployment)
+
+This bot **stores every group message and private DM** it receives (see the
+Messages viewer). Because of that, an unprotected dashboard is a data leak.
+
+1. **Set `ADMIN_PASSWORD`** — without it the dashboard (including
+   `/api/messages` and exports) is reachable by anyone who finds the URL.
+2. **Set `AUTH_REQUIRE_PASSWORD=1`** — makes the dashboard *refuse* to serve
+   data if no password is configured, instead of falling open.
+3. **Set `OWNER_ID`** (numeric) instead of relying on `OWNER_USERNAME`.
+   Telegram usernames can be released and re-registered by someone else; a
+   recycled handle must not inherit owner rights.
+4. **Decide on message retention.** `MESSAGE_LOG_RETENTION_DAYS` defaults to
+   **30** days. Set `0` to keep everything (larger storage + privacy surface).
+5. **Serve over HTTPS** (Render/Railway do). The session cookie is marked
+   `Secure` automatically when the request arrives over HTTPS.
+6. **Never share `BOT_TOKEN`.** One `getUpdates` consumer per token — a
+   duplicate deployment causes 409 conflicts and the bot backs off.
+
+Login is rate-limited (5 failures / 5 min / IP) and sessions are HMAC-signed
+with a server-enforced expiry (`ADMIN_SESSION_HOURS`, default 720h). Changing
+`ADMIN_PASSWORD` invalidates every existing session.
+
+## 🔤 Fonts (leaderboard image)
+
+The leaderboard renders user names as a PNG. `python:3.11-slim` ships **no**
+fonts, so Bangla/Devanagari/Arabic/CJK/emoji names rendered as empty boxes.
+
+The Docker image now installs `fonts-noto-core` + `fonts-noto-color-emoji`.
+On non-Docker hosts, either install those packages or drop the `.ttf` files
+into the repo's `fonts/` directory (searched automatically), or point
+`FONT_DIR` at an existing font directory.

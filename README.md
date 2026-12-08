@@ -75,7 +75,7 @@ as before. Only text and media captions/labels are stored (media files themselve
 | Variable | Default | Purpose |
 |---|---|---|
 | `MESSAGE_LOG_ENABLED` | `1` | `0` turns message capture off |
-| `MESSAGE_LOG_RETENTION_DAYS` | `0` | `0` keeps everything; a number deletes messages older than that many days |
+| `MESSAGE_LOG_RETENTION_DAYS` | `30` | Deletes messages older than this many days (hourly sweep). Set `0` to keep everything |
 
 The chat list shows every group and user stored in the database, including ones with no captured
 messages yet (marked "No messages captured yet").
@@ -126,13 +126,13 @@ message is inside the same export. Media files are not imported, only their labe
 | `/dwarn` | Warn + delete the offender's message |
 | `/swarn` | Silent warning (no chat reply; deletes the command + user's message) |
 | `/rmwarn` / `/removewarn` / `/unwarn` / `/delwarn` | Remove the most recent warning |
-| `/resetwarn` / `/clearwarn` | Clear all warnings |
+| `/resetwarn` / `/clearwarn` | Clear warnings **in this group** (use the dashboard to clear a user across all groups) |
 | `/warns` | View a user's warnings with reasons |
 | `/warnings` | View warning config (limit, mode, expiry) |
 | `/setwarnlimit` `<n>` | Set warn limit (1-20, default 3) |
 | `/setwarnmode` `<action> [time]` | Set warn mode: `kick`, `ban`, `tban <TIME>`, `mute`, `tmute <TIME>` |
 | `/setwarntime` `<time|off>` (alias `/warntime`) | Enable warning expiry (e.g. `/setwarntime 12w`) or `/setwarntime off` |
-| `/mutelist` / `/banlist` | Show active mutes / bans |
+| `/mutelist` / `/banlist` | Show active mutes / bans (permanent `/ban`s are now recorded and listed) |
 | `/promote` / `/demote` | Grant / remove Administrator rights |
 | `/lock` / `/unlock` | Lock / unlock the group |
 | `/pin` / `/unpin` | Pin / unpin messages |
@@ -173,7 +173,14 @@ message is inside the same export. Media files are not imported, only their labe
 | `/settitle` / `/setdesc` | Change group title / description |
 | `/link` | Fetch group invite link |
 | `/admins` | List all group admins |
-| `/setgroup` | Group setup helper |
+| `/locks` | Interactive per-type lock panel (sticker/media/url/forward/poll/…) |
+| `/purge` / `/spurge` / `/purgefrom` + `/purgeto` | Bulk message deletion (ranged purge expires after 3 min) |
+| `/ttt` / `/tttset` | Start a Tic-Tac-Toe game / toggle TTT in this group |
+| `/setkeyword` / `/set_keyword` (alias `/setkeywords`) | Set keyword-alert words |
+| `/keyword_alert` | Alias for `/keywordalert` |
+| `/resetwarnings` | Alias of `/clearwarn` (clears warnings in **this group** only) |
+| `/s_ban` / `/s_kick` / `/s_mute` | Developer-only shadow moderation (requires `shadow_admins` config) |
+| `/setgroup` | Owner-only: set the main-group link, then **DMs an invite to every user in the database** |
 
 ---
 
@@ -264,6 +271,21 @@ New `.py` files and folders are picked up by the Docker build automatically (the
 
 ---
 
+## 📦 Dependency management
+
+`requirements.txt` pins **major** versions (`fastapi>=0.115,<1.0`, …) so a
+fresh install cannot silently cross a breaking release.
+
+`requirements.lock` pins **exact** versions that this project was verified
+against. Use it when you want byte-for-byte reproducible deploys:
+
+```bash
+pip install -r requirements.lock     # reproducible
+pip install -r requirements.txt      # allowed-patch-range
+```
+
+Dev/CI-only tools live in `requirements-dev.txt` (pytest, pyflakes).
+
 ## 🚀 Quick Start
 
 ```bash
@@ -290,7 +312,7 @@ python -m uvicorn app:app --host 0.0.0.0 --port 8000
 - **Render** — see `render.yaml` (set `BOT_TOKEN`, `DATABASE_URL`, `PUBLIC_URL`, `ADMIN_PASSWORD` in the dashboard).
 - **Railway** — same env vars, `up.railway.app` domain becomes `PUBLIC_URL`.
 - **Docker** — multi-stage, non-root, health-checked container (`docker build -t group-manager .` — see [`DEPLOY_GUIDE.md`](DEPLOY_GUIDE.md)).
-- **VPS** — full step-by-step guide in [`DEPLOY_GUIDE.md`](DEPLOY_GUIDE.md) (also covers `pm2`/`tmux` background running).
+- **VPS** — step-by-step guide in [`DEPLOY_GUIDE.md`](DEPLOY_GUIDE.md) (Docker + `uvicorn`; run it under `systemd`, `tmux` or `pm2` yourself — the guide does not script that).
 
 ### Optional Environment Variables
 
@@ -300,6 +322,12 @@ python -m uvicorn app:app --host 0.0.0.0 --port 8000
 | `DATABASE_URL` | *(none — required)* | PostgreSQL URL (e.g. Neon). No SQLite fallback exists — without it the bot cannot start |
 | `PUBLIC_URL` | *(none)* | Public base URL for Telegram “View on Website” buttons (e.g. `https://your-app.onrender.com`) — also accepts `LEADERBOARD_URL`, `RENDER_EXTERNAL_URL` |
 | `ADMIN_PASSWORD` | *(open)* | Dashboard password — if set, `/` requires login at `/login` (also `DASHBOARD_PASSWORD`) |
+| `AUTH_REQUIRE_PASSWORD` | *(off)* | `1` = **fail closed**: the dashboard refuses to serve data when no `ADMIN_PASSWORD` is set (recommended — this bot stores every message) |
+| `ADMIN_SESSION_HOURS` | `720` | Dashboard login lifetime. Sessions are HMAC-signed and expire server-side |
+| `OWNER_ID` | *(none)* | **Numeric** Telegram ID of the owner. Preferred over `OWNER_USERNAME`: usernames can be recycled, IDs cannot |
+| `MESSAGE_LOG_RETENTION_DAYS` | `30` | Messages older than this are deleted hourly. Set `0` to keep everything forever |
+| `FONT_DIR` | *(bundled)* | Extra font directory for the leaderboard image (bundled `fonts/` is searched automatically) |
+| `LEADERBOARD_IMAGE_CACHE_SECONDS` | `60` | Cache TTL for the otherwise-public leaderboard PNG |
 | `CHAT_ACTIVITY_ENABLED` | `1` | Master switch for the whole Chat Activity system |
 | `CHAT_ACTIVITY_TIMEZONE` | `Asia/Dhaka` | IANA timezone for daily/weekly leaderboards |
 | `RANK_SPAM_MAX` | `4` | Max msgs before ranking cooldown (2-20, dashboard overrides) |

@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from database import db
+from memory_guard import BoundDict, BoundedDequeMap
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +46,10 @@ _RANK_SPAM_MAX = _RANK_SPAM_MAX_DEFAULT
 _RANK_SPAM_WINDOW = _RANK_SPAM_WINDOW_DEFAULT
 _RANK_SPAM_COOLDOWN = _RANK_SPAM_COOLDOWN_DEFAULT
 
-_rank_timestamps = collections.defaultdict(collections.deque)  # {(chat_id, user_id): deque[timestamp]}
-_rank_cooldown_until: dict[tuple, float] = {}  # {(chat_id, user_id): unix_expire}
+# Bounded state: keys idle for over an hour are evicted and the maps have a
+# hard cap, so a busy bot does not retain an entry per user forever.
+_rank_timestamps = BoundedDequeMap(max_keys=20000, maxlen=64, idle_seconds=3600)  # {(chat_id, user_id): deque}
+_rank_cooldown_until = BoundDict(max_keys=20000, ttl=7200)  # {(chat_id, user_id): unix_expire}
 
 def _get_rank_spam_settings():
     """Fetch live ranking anti-spam settings (DB overrides env). Returns (max, window, cooldown)."""
@@ -140,9 +143,14 @@ def _is_admin(bot, chat_id, user_id):
         return False
 
 
-def _is_owner(username):
+def _is_owner(username, user_id=None):
+    """Owner check that prefers the numeric OWNER_ID over a recyclable @username."""
     try:
         config = db.get_config()
+        owner_id = (os.environ.get("OWNER_ID", "").strip()
+                    or str(config.get("owner_id", "") or "").strip())
+        if owner_id:
+            return user_id is not None and str(user_id).strip() == owner_id
         owner = config.get("owner_username", "")
         return bool(username and owner and username.lower().replace("@", "") == owner.lower())
     except Exception:
@@ -402,18 +410,39 @@ _FONT_FAMILY_PATTERNS = {
 
 
 def _font_dirs():
+    """Directories searched for font files.
+
+    Order matters: an explicit FONT_DIR env override wins, then fonts bundled
+    next to the project (./fonts — works even on a bare container), then the
+    OS font directories.
+
+    Without the first two the Docker image (`python:3.11-slim`) had NO fonts at
+    all: every family resolved to zero files and rendering fell back to
+    PIL's tiny Latin-only bitmap font — Bangla/emoji names showed as boxes,
+    contradicting the "unicode fallback, never blank" promise in the README.
+    """
     dirs = []
+
+    env_dir = os.getenv("FONT_DIR", "").strip()
+    if env_dir:
+        dirs.append(env_dir)
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    dirs.extend([
+        os.path.join(here, "fonts"),
+        os.path.join(os.path.dirname(here), "fonts"),
+        "/app/fonts",
+    ])
+
     if os.name == "nt":
         dirs.append(r"C:\Windows\Fonts")
     else:
-        for base in (
+        dirs.extend([
             "/usr/share/fonts",
             "/usr/local/share/fonts",
             os.path.expanduser("~/.fonts"),
             os.path.expanduser("~/.local/share/fonts"),
-        ):
-            if os.path.isdir(base):
-                dirs.append(base)
+        ])
     return [d for d in dirs if d and os.path.isdir(d)]
 
 
@@ -859,7 +888,7 @@ def generate_leaderboard_image(entries, mode_label="OVERALL", group_title="", to
                 if len(runs_text) < len(name) * 0.5 and len(name) > 2:
                     logger.warning(f"Leaderboard name dropped Rank {rank}: raw={raw_display!r} name={name!r} runs_text={runs_text!r} -> fallback")
                     name_runs = []
-            except:
+            except Exception:
                 pass
         fallback_reason = None
         if not name_runs:
@@ -927,14 +956,14 @@ def generate_leaderboard_image(entries, mode_label="OVERALL", group_title="", to
                         while display_text and d.textlength(display_text + "…", font=use_font) > name_max_w:
                             display_text = display_text[:-1]
                         display_text = display_text.rstrip() + "…"
-                except:
+                except Exception:
                     display_text = name[:20] + "…" if len(name) > 20 else name
                 d.text((name_x, center - 17), display_text, font=use_font, fill=HI)
             elif name_runs:
                 # Verify runs actually have width — if 0, fallback to direct draw
                 try:
                     w = _runs_width(d, name_runs)
-                except:
+                except Exception:
                     w = -1
                 if w < 1:
                     raise ValueError(f"runs width 0 for name={name!r} rank={rank}")
@@ -1460,7 +1489,7 @@ def register_chat_handlers(bot):
         if int(call.message.chat.id) != int(chat_id):
             bot.answer_callback_query(call.id, "❌ Not allowed for this group.")
             return
-        if not _is_admin(bot, chat_id, call.from_user.id) and not _is_owner(call.from_user.username):
+        if not _is_admin(bot, chat_id, call.from_user.id) and not _is_owner(call.from_user.username, call.from_user.id):
             return _reply_not_admin(bot, call)
         try:
             if parts[1] == "toggle":

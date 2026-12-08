@@ -18,8 +18,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-RUN python -m venv /venv && /venv/bin/pip install --upgrade pip && /venv/bin/pip install -r requirements.txt
+# Prefer the fully-pinned lock file (reproducible build). requirements.txt
+# remains in the context as the human-readable source of intent.
+COPY requirements.txt requirements.lock ./
+RUN python -m venv /venv \
+    && /venv/bin/pip install --upgrade pip \
+    && /venv/bin/pip install --no-cache-dir -r requirements.lock
 
 # ─────────────────────────────────────────────────────────────
 # Stage 2 — runtime: minimal image with dependencies + app code
@@ -38,8 +42,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Runtime lib for psycopg2 (libpq5 only — not the build headers)
-RUN apt-get update && apt-get install -y --no-install-recommends libpq5 \
+# Runtime lib for psycopg2 (libpq5 only — not the build headers),
+# plus FONTS: the leaderboard image renders user display names, and the slim
+# image ships none — Bangla/Arabic/CJK/emoji names fell back to a Latin-only
+# bitmap font and rendered as boxes. `fonts-noto-core` covers South-Asian and
+# other scripts; `fonts-noto-color-emoji` covers emoji.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libpq5 \
+        fonts-noto-core \
+        fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --create-home --shell /usr/sbin/nologin app

@@ -919,7 +919,6 @@ def _help_page_text(key):
 
 
 def _help_page_markup(key):
-    label = next((l for k, l, _ in _HELP_CATEGORIES if k == key), "❓ Help")
     rows = []
     rows += _nav_buttons(parent="help", main=True)
     return _markup_buttons(rows)
@@ -946,7 +945,7 @@ def _about_text(bot):
         f"<b>ℹ️ ABOUT {html.escape(name)}</b>",
         "",
         f"📛 <b>Name:</b> {html.escape(name)}",
-        f"📝 <b>Description:</b> Interactive group management &amp; moderation bot with a live interactive dashboard.",
+        "📝 <b>Description:</b> Interactive group management &amp; moderation bot with a live interactive dashboard.",
     ]
     if version:
         lines.append(f"📦 <b>Version:</b> {html.escape(version)}")
