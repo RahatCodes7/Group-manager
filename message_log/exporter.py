@@ -61,6 +61,27 @@ def serialize_message(row):
     }
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "|", "%")
+_FORMULA_LEADING = " \t\r\n\x0b\x0c"
+
+
+def csv_safe(value):
+    """Neutralize spreadsheet formula injection in exported cell values.
+
+    Message text and display names are attacker-controlled; a cell whose
+    text starts with =, +, -, @, | or % (optionally after whitespace or
+    control characters) is executed as a formula by Excel/Sheets when the
+    admin opens the export. Prefix such values with a single quote, which
+    spreadsheet apps treat as a text marker and do not display.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip(_FORMULA_LEADING)
+    if stripped and stripped[0] in _FORMULA_PREFIXES:
+        return "'" + value
+    return value
+
+
 def safe_filename(title, chat_id):
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", (title or "").strip()).strip("_") or "chat"
     return f"{base[:60]}_{chat_id}"
@@ -89,9 +110,10 @@ def build_export(rows, fmt, chat_title="", chat_id=""):
         ])
         for r in rows:
             writer.writerow([
-                r["id"], format_sent_at(r["sent_at"]), r["chat_id"], r["chat_title"],
-                r["message_id"], r["user_id"], r["user_name"], r["username"], r["content_type"],
-                r["text"], r["reply_to_message_id"] or "", r["reply_to_user_name"], r["reply_to_text"],
+                r["id"], format_sent_at(r["sent_at"]), r["chat_id"], csv_safe(r["chat_title"]),
+                r["message_id"], r["user_id"], csv_safe(r["user_name"]), csv_safe(r["username"]),
+                r["content_type"], csv_safe(r["text"]), r["reply_to_message_id"] or "",
+                csv_safe(r["reply_to_user_name"]), csv_safe(r["reply_to_text"]),
             ])
         # UTF-8 BOM so Excel shows Bengali / emoji text correctly
         return buf.getvalue().encode("utf-8-sig"), "text/csv", "csv"
