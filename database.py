@@ -1087,9 +1087,13 @@ class Database:
         with self.lock:
             try:
                 c = self.conn.cursor()
+                # App-side UTC string (not DB CURRENT_TIMESTAMP): the
+                # scheduler compares join_time against datetime.now(timezone.utc),
+                # so the stored value must be UTC regardless of DB session TZ.
+                join_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 c.execute(
-                    "INSERT INTO pending_captchas (chat_id, user_id, captcha_type, correct_answer, join_time) VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP) ON CONFLICT(chat_id, user_id) DO UPDATE SET captcha_type=excluded.captcha_type, correct_answer=excluded.correct_answer, join_time=excluded.join_time",
-                    (str(chat_id), str(user_id), captcha_type, str(correct_answer))
+                    "INSERT INTO pending_captchas (chat_id, user_id, captcha_type, correct_answer, join_time) VALUES (%s, %s, %s, %s, %s) ON CONFLICT(chat_id, user_id) DO UPDATE SET captcha_type=excluded.captcha_type, correct_answer=excluded.correct_answer, join_time=excluded.join_time",
+                    (str(chat_id), str(user_id), captcha_type, str(correct_answer), join_time)
                 )
                 self.conn.commit()
             except Exception as e:
@@ -1309,7 +1313,10 @@ class Database:
     def add_message_count(self, chat_id):
         if not self._check_conn():
             return
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # UTC-naive string, matching ensure_user and the mute/ban expiry
+        # convention (all app-written timestamps are UTC; DB CURRENT_TIMESTAMP
+        # defaults remain session-TZ but are only ever compared to app UTC).
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         with self.lock:
             try:
                 c = self.conn.cursor()

@@ -7,7 +7,7 @@ from tictactoe import (get_game, get_active_game, create_lobby, join_lobby,
     cancel_game,
     build_lobby_markup, build_board_markup, build_game_over_markup,
     format_lobby_message, format_game_message, format_game_over_message)
-from chat_activity import register_chat_handlers, track_group_message
+from chat_activity import register_chat_handlers, track_group_message, get_today
 from message_log import register_message_log
 from filter_media import serialize_filter, send_filter
 from user_errors import friendly_error
@@ -814,14 +814,13 @@ def _captcha_unmute(bot, chat_id, user_id, call=None):
         except Exception:
             name_html = "<b>User</b>"
             username  = "No Username"
-        from datetime import datetime
         g_title    = ""
         try:
             chat_obj   = bot.get_chat(chat_id)
             g_title    = html.escape(str(getattr(chat_obj, 'title', 'Group')))
         except Exception:
             g_title = "Group"
-        date_now = datetime.now().strftime("%Y-%m-%d")
+        date_now = get_today()
         text = (welcome_text
                 .replace("{name}", name_html)
                 .replace("{id}", str(user_id))
@@ -1199,8 +1198,7 @@ def register_handlers(bot):
             username   = f"@{uname}" if member.username else "No Username"
             g_title    = getattr(chat, 'title', None) or "this group"
             group_name = html.escape(str(g_title))
-            from datetime import datetime
-            date_now   = datetime.now().strftime("%Y-%m-%d")
+            date_now   = get_today()
 
             try:
                 # Replace placeholders with properly escaped values
@@ -1281,8 +1279,7 @@ def register_handlers(bot):
             username   = f"@{uname}" if member.username else "No Username"
             g_title    = getattr(chat, 'title', None) or "this group"
             group_name = html.escape(str(g_title))
-            from datetime import datetime
-            date_now   = datetime.now().strftime("%Y-%m-%d")
+            date_now   = get_today()
 
             try:
                 text = (leave_text

@@ -198,7 +198,7 @@ class BotManager:
 
                 # ── CAPTCHA: check pending captchas for kick/mute timeouts ──
                 try:
-                    from datetime import datetime
+                    from datetime import datetime, timezone
                     import re as _re
 
                     def _parse_duration_secs(val):
@@ -222,22 +222,25 @@ class BotManager:
                         if not val:
                             return None
                         s = str(val).strip()
+                        # join_time is stored as a UTC string (see
+                        # db.add_pending_captcha) — always return aware UTC
+                        # so elapsed math against datetime.now(timezone.utc)
+                        # is consistent (previously naive-vs-utcnow()).
                         for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'):
                             try:
-                                return datetime.strptime(s[:19], fmt)
+                                return datetime.strptime(s[:19], fmt).replace(tzinfo=timezone.utc)
                             except ValueError:
                                 pass
                         try:
                             dt = datetime.fromisoformat(s)
-                            if dt.tzinfo is not None:
-                                from datetime import timezone as _tz
-                                dt = dt.astimezone(_tz.utc).replace(tzinfo=None)
-                            return dt
                         except Exception:
                             return None
+                        if dt.tzinfo is None:
+                            return dt.replace(tzinfo=timezone.utc)
+                        return dt.astimezone(timezone.utc)
 
                     pending = db.get_all_pending_captchas()
-                    now = datetime.utcnow()
+                    now = datetime.now(timezone.utc)
                     _group_data_cache = {}   # get_group once per chat per sweep
 
                     for pc in pending:
