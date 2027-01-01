@@ -40,9 +40,6 @@ _SPAM_WINDOW = 3.0  # seconds
 _keyword_alert_cooldown = BoundDict(max_keys=20000, ttl=600)
 
 # --- Performance Caches ---
-_ensured_groups = set() # {chat_id}
-_ensured_users  = set() # {user_id}
-
 class _Cache:
     """Thread-safe TTL cache for tracking handled events"""
     def __init__(self, ttl=30):
@@ -1231,7 +1228,7 @@ def register_handlers(bot):
                     try: bot.send_message(chat_id, text)
                     except Exception:
                         try: bot.send_message(chat_id, f"Welcome {member.first_name}!")
-                        except: pass
+                        except Exception: pass
         except Exception as e:
             db.log_event(f"🚨 Join Logic Error: {e}")
 
@@ -1309,7 +1306,7 @@ def register_handlers(bot):
                  db.log_event(f"⚠️ Leave Error in {chat_id}: {e}")
                  if "429" not in str(e) and "Too Many Requests" not in str(e):
                      try: bot.send_message(chat_id, text)
-                     except: pass
+                     except Exception: pass
         except Exception as e:
             db.log_event(f"🚨 Leave Logic Error: {e}")
 

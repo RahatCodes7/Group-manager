@@ -848,19 +848,6 @@ class Database:
         c.execute("CREATE INDEX IF NOT EXISTS idx_infraction_chat_user ON infraction_history(chat_id, user_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_infraction_issued_at ON infraction_history(issued_at DESC)")
 
-        # ── SCHEDULED MESSAGES ──
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS scheduled_messages (
-                id BIGSERIAL PRIMARY KEY, chat_id TEXT NOT NULL, message TEXT NOT NULL,
-                scheduled_at TIMESTAMP NOT NULL, message_type TEXT DEFAULT 'text',
-                file_id TEXT, status TEXT DEFAULT 'pending',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(chat_id, scheduled_at)
-            )
-        """)
-        c.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_messages_chat_id ON scheduled_messages(chat_id)")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_messages_scheduled_at ON scheduled_messages(scheduled_at)")
-
         # ── USER STATS ──
         c.execute("""
             CREATE TABLE IF NOT EXISTS user_stats (
@@ -1558,8 +1545,6 @@ class Database:
                     base['total_mutes'] = c.fetchone()['cm']
                     c.execute("SELECT COUNT(*) as cb FROM user_bans WHERE is_active=1")
                     base['total_bans'] = c.fetchone()['cb']
-                    c.execute("SELECT COUNT(*) as cs FROM scheduled_messages WHERE status='pending'")
-                    base['total_scheduled'] = c.fetchone()['cs']
                     return base
                 except Exception:
                     return base
@@ -2225,48 +2210,6 @@ class Database:
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # SCHEDULED MESSAGES SYSTEM
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    def add_scheduled_message(self, chat_id, message, scheduled_at, message_type="text", file_id=None):
-        """Add a scheduled message to the database"""
-        if not self._check_conn():
-            return
-        str_chat = str(chat_id)
-        with self.lock:
-            try:
-                c = self.conn.cursor()
-                c.execute(
-                    """INSERT INTO scheduled_messages (chat_id, message, scheduled_at, message_type, file_id, status)
-                       VALUES (%s, %s, %s, %s, %s, 'pending')""",
-                    (str_chat, message, scheduled_at, message_type, file_id)
-                )
-                self.conn.commit()
-            except Exception as e:
-                logger.error(f"Error in add_scheduled_message: {e}", exc_info=True)
-
-    def get_pending_scheduled_messages(self):
-        with self._read_guard():
-            """Get all pending scheduled messages that are due"""
-            if not self._check_conn():
-                return []
-            with self.lock:
-                try:
-                    c = self.conn.cursor()
-                    c.execute("SELECT * FROM scheduled_messages WHERE status='pending' AND scheduled_at <= NOW() ORDER BY scheduled_at ASC")
-                    return [dict(r) for r in c.fetchall()]
-                except Exception:
-                    return []
-
-    def update_scheduled_message_status(self, message_id, status):
-        """Update the status of a scheduled message"""
-        if not self._check_conn():
-            return
-        with self.lock:
-            try:
-                c = self.conn.cursor()
-                c.execute("UPDATE scheduled_messages SET status=%s WHERE id=%s", (status, message_id))
-                self.conn.commit()
-            except Exception as e:
-                logger.error(f"Error in update_scheduled_message_status: {e}", exc_info=True)
-
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # LOG SYSTEM
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -2438,13 +2381,6 @@ class Database:
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # UTILITY METHODS
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    def replace_database(self, backup_file):
-        """PostgreSQL is not file-based — replacing the database through a
-        backup-file copy is not supported. Restore via pg_dump/psql outside
-        this process instead."""
-        logger.error("❌ replace_database is not supported on PostgreSQL — restore via pg_dump/psql outside this process.")
-        return False
-
     # CHAT ACTIVITY / RANKINGS SYSTEM
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     def track_chat_message(self, chat_id, user_id, display_name, username, today_str, week_start,

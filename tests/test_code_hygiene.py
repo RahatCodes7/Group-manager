@@ -20,7 +20,7 @@ class HygieneTests(unittest.TestCase):
         for path in ROOT.glob("*.py"):
             with self.subTest(file=path.name):
                 self.assertIsNone(
-                    re.search(r"(?m)^\s*except:\s*$", path.read_text(encoding="utf-8")),
+                    re.search(r"(?m)^\s*except\s*:", path.read_text(encoding="utf-8")),
                     f"bare `except:` in {path.name}",
                 )
 
@@ -28,6 +28,17 @@ class HygieneTests(unittest.TestCase):
         html = (ROOT / "templates" / "dashboard.html").read_text(encoding="utf-8")
         self.assertEqual(html.count("function esc("), 1,
                          "duplicate esc() definitions shadow each other")
+
+    def test_dead_code_stays_removed(self):
+        """Removed dead code must not creep back: unused ensure-sets, the
+        never-called scheduled-messages stack, and replace_database stub."""
+        import bot_handlers
+        import database
+        self.assertFalse(hasattr(bot_handlers, "_ensured_groups"))
+        self.assertFalse(hasattr(bot_handlers, "_ensured_users"))
+        for name in ("add_scheduled_message", "get_pending_scheduled_messages",
+                     "update_scheduled_message_status", "replace_database"):
+            self.assertFalse(hasattr(database.db, name), name)
 
     def test_dashboard_escapes_error_text(self):
         """Sync-job errors carry Telegram API text into innerHTML."""
