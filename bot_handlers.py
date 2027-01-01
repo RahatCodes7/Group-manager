@@ -2,7 +2,7 @@ import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 from database import db
 import dashboard_menu
-from tictactoe import (init_db, get_game, get_active_game, create_lobby, join_lobby,
+from tictactoe import (get_game, get_active_game, create_lobby, join_lobby,
     create_game_from_lobby, make_move, get_scores, get_global_scores,
     cancel_game,
     build_lobby_markup, build_board_markup, build_game_over_markup,
@@ -13,10 +13,9 @@ from filter_media import serialize_filter, send_filter
 from user_errors import friendly_error
 from memory_guard import BoundDict, BoundedDequeMap
 
-try:
-    init_db()
-except Exception:
-    pass
+# NOTE: tic-tac-toe tables are initialized at startup (app lifespan /
+# BotManager.start_bot), not at import time — importing this module must
+# not perform DB I/O.
 
 import logging
 import os

@@ -34,6 +34,14 @@ class BotManager:
         self.scheduler_thread = None
 
     def start_bot(self):
+        # Idempotent DDL for tic-tac-toe tables; owned here (and by the app
+        # lifespan) instead of at import time in bot_handlers.
+        try:
+            from tictactoe import init_db as _ttt_init_db
+            _ttt_init_db()
+        except Exception:
+            logger.exception("Tic-tac-toe DB init failed at bot start; "
+                             "games unavailable until the database is reachable")
         config = db.get_config()
         # The database is the runtime source of truth (seeded from the env
         # on first boot), so a Save & Apply in the dashboard takes effect on

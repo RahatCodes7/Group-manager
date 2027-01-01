@@ -232,12 +232,37 @@ class Database:
         self._checked_out_lock = threading.Lock()
         self._last_conn_check = 0.0
         self.lock = _OperationLock(on_outermost_exit=self._release_local_conn)
-        if self._connect():
+        # Lazy: do NOT connect/migrate here. `from database import db` used to
+        # open a pool (and run DDL) at import time, so importing a handler
+        # module in a test/script blocked on the network (15s timeout) and
+        # could crash on a bad DATABASE_URL. The first real operation
+        # (_check_conn / conn) runs _ensure_initialized() instead.
+        self._initialized = False
+        self._init_lock = threading.Lock()
+        # No SQLite fallback — this database is PostgreSQL-only.
+
+    def _ensure_initialized(self) -> bool:
+        """Connect + migrate on first use (exactly once per process).
+
+        Returns True when the pool is usable. On connect failure the flag
+        stays False so the next operation retries — matching the previous
+        _check_conn() reconnect behaviour. Migration failure is logged and
+        does not block serving (it is also retried opportunistically).
+        """
+        if getattr(self, "_initialized", False):
+            return True
+        lock = self.__dict__.setdefault("_init_lock", threading.Lock())
+        with lock:
+            if self.__dict__.get("_initialized"):
+                return True
+            if not self._connect():
+                return False
             try:
                 self._migrate()
             except Exception as e:
                 logger.error(f"❌ Database migration failed: {e}", exc_info=True)
-        # No SQLite fallback — this database is PostgreSQL-only.
+            self._initialized = True
+            return True
 
     # ----------------------------------------------------------
     # Pool lifecycle
@@ -383,6 +408,8 @@ class Database:
         if self._pool is not None and \
                 (_time.time() - self._last_conn_check) < self._CONN_CHECK_INTERVAL:
             return True
+        if not getattr(self, "_initialized", False):
+            return self._ensure_initialized()
         with self.lock:
             if self._pool is not None and \
                     (_time.time() - self._last_conn_check) < self._CONN_CHECK_INTERVAL:
@@ -419,6 +446,8 @@ class Database:
         Tictactoe's begin_atomic() pattern is still fully supported (it
         borrows outside the lock and is pruned when its thread exits).
         """
+        if not getattr(self, "_initialized", False) and self._pool is None:
+            self._ensure_initialized()
         pool = self._ensure_pool()
         ident = threading.get_ident()
         with self._checked_out_lock:

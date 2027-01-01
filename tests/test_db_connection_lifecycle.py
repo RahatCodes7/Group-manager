@@ -76,6 +76,8 @@ def _fake_db(pool):
     db._checked_out = {}
     db._checked_out_lock = threading.Lock()
     db._last_conn_check = 0.0
+    db._initialized = True   # fake simulates a post-init instance (lazy init)
+    db._init_lock = threading.Lock()
     db.lock = _OperationLock(on_outermost_exit=db._release_local_conn)
     return db
 

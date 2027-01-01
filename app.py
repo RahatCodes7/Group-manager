@@ -1,5 +1,5 @@
-from dotenv import load_dotenv
-load_dotenv()
+# NOTE: .env loading happens in database.py (imported below) so the bot and
+# dashboard share one code path; do not load_dotenv() again here.
 
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Form, Response
@@ -23,11 +23,13 @@ import threading
 from urllib.parse import urlparse
 from tictactoe import init_db
 from user_errors import friendly_error
+from env_parse import env_int
+import logging
 
-try:
-    init_db()
-except Exception:
-    pass
+logger = logging.getLogger(__name__)
+
+# Tic-tac-toe tables are created in lifespan startup (_startup_sync), not at
+# import time: importing this module must not perform DB I/O.
 
 # Admin panel protection (set ADMIN_PASSWORD or DASHBOARD_PASSWORD in env to enable)
 ADMIN_PASSWORD = (os.getenv("ADMIN_PASSWORD") or os.getenv("DASHBOARD_PASSWORD") or "").strip()
@@ -44,7 +46,7 @@ AUTH_REQUIRE_PASSWORD = (
 )
 
 SESSION_COOKIE = "admin_session"
-SESSION_TTL_SECONDS = int(os.getenv("ADMIN_SESSION_HOURS", "720").strip() or "720") * 3600
+SESSION_TTL_SECONDS = env_int("ADMIN_SESSION_HOURS", 720, min_value=1) * 3600
 
 
 def _auth_locked() -> bool:
@@ -324,12 +326,19 @@ def _startup_sync():
         if db.get_config().get("is_running", False):
             db.update_config("is_running", False)
 
+    # Tic-tac-toe tables (idempotent DDL, off-loop via lifespan).
+    try:
+        init_db()
+    except Exception:
+        logger.exception("Tic-tac-toe DB init failed at startup; "
+                         "games unavailable until the database is reachable")
+
     # Mark orphaned sync jobs (e.g. killed mid-run) as interrupted so the
     # dashboard never shows a phantom 'running' job that no worker owns.
     try:
         group_sync.mark_stale_jobs_on_startup()
     except Exception as e:
-        print(f"⚠️ Could not mark stale sync jobs: {e}")
+        logger.error(f"⚠️ Could not mark stale sync jobs: {e}", exc_info=True)
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
@@ -372,10 +381,10 @@ def _json_response(data, status_code=200):
 
 # Leaderboard image: tiny TTL cache + a render concurrency cap so the public
 # endpoint cannot be used to burn CPU unboundedly.
-IMAGE_CACHE_TTL_SECONDS = int(os.getenv("LEADERBOARD_IMAGE_CACHE_SECONDS", "60").strip() or "60")
+IMAGE_CACHE_TTL_SECONDS = env_int("LEADERBOARD_IMAGE_CACHE_SECONDS", 60)
 _IMAGE_CACHE = {}
 _image_render_semaphore = asyncio.Semaphore(
-    max(1, int(os.getenv("LEADERBOARD_IMAGE_MAX_CONCURRENCY", "2").strip() or "2"))
+    max(1, env_int("LEADERBOARD_IMAGE_MAX_CONCURRENCY", 2))
 )
 
 os.makedirs("templates", exist_ok=True)
