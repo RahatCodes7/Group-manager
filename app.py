@@ -1542,7 +1542,7 @@ async def api_message_chats():
                 "last_at": "", "last_at_local": "",
             }
     except Exception as e:
-        print(f"messages: could not list groups/users: {e}")
+        logger.warning(f"messages: could not list groups/users: {e}")
 
     # Chats with real messages first (newest activity), then empty ones by name.
     active = sorted([c for c in chats.values() if c["message_count"]], key=lambda c: c["last_at"], reverse=True)
