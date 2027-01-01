@@ -321,7 +321,12 @@ async def health_check():
     # Touch the database so a keep-alive ping keeps the database (e.g. Neon)
     # awake even when the bot has no message traffic.
     db_alive = await run_blocking(_db_alive_sync)
-    return {"status": "ok", "database": "connected" if db_alive else "unavailable"}
+    if not db_alive:
+        # Never report "ok" for a dead database: platform healthchecks
+        # (Render, Docker HEALTHCHECK) must be able to see the outage.
+        return JSONResponse(
+            {"status": "unavailable", "database": "unavailable"}, status_code=503)
+    return {"status": "ok", "database": "connected"}
 
 @app.get("/ping")
 async def ping():

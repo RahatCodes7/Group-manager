@@ -12,10 +12,13 @@ import contextlib
 import os
 import sys
 import json
+import logging
 import threading
 import time as _time
 import uuid
 from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
 
 # Load .env so DATABASE_URL is picked up even when running the bot standalone
 try:
@@ -69,13 +72,18 @@ class _Conn:
         try:
             self.raw.commit()
         except Exception:
-            pass
+            logger.exception("DB commit failed; transaction was NOT persisted")
+            try:
+                self.raw.rollback()
+            except Exception:
+                pass
+            raise
 
     def rollback(self):
         try:
             self.raw.rollback()
         except Exception:
-            pass
+            logger.exception("DB rollback failed (connection may be dead)")
 
     def close(self):
         try:
@@ -228,7 +236,7 @@ class Database:
             try:
                 self._migrate()
             except Exception as e:
-                print(f"❌ Database migration failed: {e}")
+                logger.error(f"❌ Database migration failed: {e}", exc_info=True)
         # No SQLite fallback — this database is PostgreSQL-only.
 
     # ----------------------------------------------------------
@@ -354,7 +362,7 @@ class Database:
             finally:
                 pool.putconn(conn)
             self._last_conn_check = _time.time()
-            print("✅ PostgreSQL database connected successfully.")
+            logger.info("✅ PostgreSQL database connected successfully.")
             return True
         except Exception as e:
             try:
@@ -366,7 +374,7 @@ class Database:
             with self._checked_out_lock:
                 self._checked_out.clear()
             self._last_conn_check = 0.0
-            print(f"❌ PostgreSQL connection failed: {e}")
+            logger.error(f"❌ PostgreSQL connection failed: {e}", exc_info=True)
             return False
 
     def _check_conn(self):
@@ -474,9 +482,9 @@ class Database:
                 c = self.conn.cursor()
                 self._migrate_schema(c)
                 self.conn.commit()
-                print("✅ PostgreSQL migration check complete.")
+                logger.info("✅ PostgreSQL migration check complete.")
             except Exception as e:
-                print(f"❌ PostgreSQL migration failed: {e}")
+                logger.error(f"❌ PostgreSQL migration failed: {e}", exc_info=True)
                 try:
                     self.conn.rollback()
                 except Exception:
@@ -930,7 +938,7 @@ class Database:
                     _config_cache.set("config", conf)
                     return conf
                 except Exception as e:
-                    print(f"Error in get_config: {e}")
+                    logger.error(f"Error in get_config: {e}", exc_info=True)
                     return {}
 
     def update_config(self, key, value):
@@ -946,7 +954,7 @@ class Database:
                 self.conn.commit()
                 _config_cache.invalidate("config")
             except Exception as e:
-                print(f"Error in update_config: {e}")
+                logger.error(f"Error in update_config: {e}", exc_info=True)
 
     def ensure_group(self, chat_id, name=None):
         if not self._check_conn():
@@ -966,7 +974,7 @@ class Database:
                     )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in ensure_group: {e}")
+                logger.error(f"Error in ensure_group: {e}", exc_info=True)
 
     def get_group(self, chat_id):
         with self._read_guard():
@@ -997,7 +1005,7 @@ class Database:
                     _group_cache.set(f"group:{str_id}", group)
                     return group
                 except Exception as e:
-                    print(f"Error in get_group: {e}")
+                    logger.error(f"Error in get_group: {e}", exc_info=True)
                     return {}
 
     def update_group_setting(self, chat_id, key, value):
@@ -1042,16 +1050,16 @@ class Database:
                                         c.execute(f"ALTER TABLE groups ADD COLUMN {key} INTEGER DEFAULT 0")
                                     self.conn.commit()
                                     c.execute(f"UPDATE groups SET {key}=%s WHERE chat_id=%s", (value, str_id))
-                                    print(f"Auto-migrated column {key} and updated")
+                                    logger.info(f"Auto-migrated column {key} and updated")
                                 except Exception as e2:
-                                    print(f"Auto-migrate failed for {key}: {e2} / original: {upd_e}")
+                                    logger.info(f"Auto-migrate failed for {key}: {e2} / original: {upd_e}")
                                     raise
                             else:
                                 raise
                 self.conn.commit()
                 _group_cache.invalidate(f"group:{str_id}")
             except Exception as e:
-                print(f"Error in update_group_setting: {e}")
+                logger.error(f"Error in update_group_setting: {e}", exc_info=True)
 
 
     # â”€â”€ CAPTCHA MANAGEMENT â”€â”€
@@ -1066,7 +1074,7 @@ class Database:
                 )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error add_pending_captcha: {e}")
+                logger.error(f"Error add_pending_captcha: {e}", exc_info=True)
 
     def get_pending_captcha(self, chat_id, user_id):
         with self._read_guard():
@@ -1078,7 +1086,7 @@ class Database:
                     row = c.fetchone()
                     return dict(row) if row else None
                 except Exception as e:
-                    print(f"Error get_pending_captcha: {e}")
+                    logger.error(f"Error get_pending_captcha: {e}", exc_info=True)
                     return None
 
     def remove_pending_captcha(self, chat_id, user_id):
@@ -1089,7 +1097,7 @@ class Database:
                 c.execute("DELETE FROM pending_captchas WHERE chat_id=%s AND user_id=%s", (str(chat_id), str(user_id)))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error remove_pending_captcha: {e}")
+                logger.error(f"Error remove_pending_captcha: {e}", exc_info=True)
 
     def get_all_pending_captchas(self):
         with self._read_guard():
@@ -1100,7 +1108,7 @@ class Database:
                     c.execute("SELECT * FROM pending_captchas")
                     return [dict(row) for row in c.fetchall()]
                 except Exception as e:
-                    print(f"Error get_all_pending_captchas: {e}")
+                    logger.error(f"Error get_all_pending_captchas: {e}", exc_info=True)
                     return []
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1130,7 +1138,7 @@ class Database:
                 )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in approve_user: {e}")
+                logger.error(f"Error in approve_user: {e}", exc_info=True)
 
     def disapprove_user(self, chat_id, user_id):
         if not self._check_conn():
@@ -1141,7 +1149,7 @@ class Database:
                 c.execute("DELETE FROM approved_users WHERE chat_id=%s AND user_id=%s", (str(chat_id), str(user_id)))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in disapprove_user: {e}")
+                logger.error(f"Error in disapprove_user: {e}", exc_info=True)
 
     def get_approved_users(self, chat_id):
         with self._read_guard():
@@ -1169,7 +1177,7 @@ class Database:
                 self.conn.commit()
                 return True
             except Exception as e:
-                print(f"Error in add_filter: {e}")
+                logger.error(f"Error in add_filter: {e}", exc_info=True)
                 try:
                     self.conn.rollback()
                 except Exception:
@@ -1186,7 +1194,7 @@ class Database:
                 c.execute("DELETE FROM filters WHERE chat_id=%s AND trigger=%s", (str_id, trigger.lower()))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in remove_filter: {e}")
+                logger.error(f"Error in remove_filter: {e}", exc_info=True)
 
     def get_user_info(self, user_id):
         with self._read_guard():
@@ -1277,7 +1285,7 @@ class Database:
                     )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in ensure_user (user_id={str_id}): {e}")
+                logger.error(f"Error in ensure_user (user_id={str_id}): {e}", exc_info=True)
 
     def add_message_count(self, chat_id):
         if not self._check_conn():
@@ -1646,7 +1654,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error saving chat message: {e}")
+                logger.error(f"Error saving chat message: {e}", exc_info=True)
                 return False
 
     def prune_chat_messages(self, retention_days):
@@ -1694,7 +1702,7 @@ class Database:
                     )
                     return [dict(row) for row in c.fetchall()]
                 except Exception as e:
-                    print(f"Error listing message conversations: {e}")
+                    logger.error(f"Error listing message conversations: {e}", exc_info=True)
                     return []
 
     def get_chat_messages(self, chat_id, before_id=None, limit=200, search=None):
@@ -1730,7 +1738,7 @@ class Database:
                     rows.reverse()
                     return rows, has_more
                 except Exception as e:
-                    print(f"Error loading chat messages: {e}")
+                    logger.error(f"Error loading chat messages: {e}", exc_info=True)
                     return [], False
 
     def iter_chat_messages_for_export(self, chat_id, max_rows=200000):
@@ -1747,7 +1755,7 @@ class Database:
                     )
                     return [dict(r) for r in c.fetchall()]
                 except Exception as e:
-                    print(f"Error exporting chat messages: {e}")
+                    logger.error(f"Error exporting chat messages: {e}", exc_info=True)
                     return []
 
     def get_warnings_leaderboard(self, limit=10):
@@ -1887,7 +1895,7 @@ class Database:
                 dur_str = f"{duration_seconds}s" if duration_seconds else "permanent"
                 self.log_event(f"🔇 Mute: {str_user} in {str_chat} for {dur_str} by {muted_by}")
             except Exception as e:
-                print(f"Error in mute_user: {e}")
+                logger.error(f"Error in mute_user: {e}", exc_info=True)
 
     def unmute_user(self, chat_id, user_id):
         """Manually unmute user"""
@@ -1901,7 +1909,7 @@ class Database:
                 c.execute("DELETE FROM user_mutes WHERE chat_id=%s AND user_id=%s", (str_chat, str_user))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in unmute_user: {e}")
+                logger.error(f"Error in unmute_user: {e}", exc_info=True)
 
     def is_user_muted(self, chat_id, user_id):
         with self._read_guard():
@@ -1955,7 +1963,7 @@ class Database:
                 dur_str = f"{duration_seconds}s" if duration_seconds else "permanent"
                 self.log_event(f"🚫 Ban: {str_user} in {str_chat} ({dur_str}) by {banned_by}")
             except Exception as e:
-                print(f"Error in ban_user: {e}")
+                logger.error(f"Error in ban_user: {e}", exc_info=True)
 
     def unban_user(self, chat_id, user_id):
         """Manually unban user"""
@@ -1969,7 +1977,7 @@ class Database:
                 c.execute("DELETE FROM user_bans WHERE chat_id=%s AND user_id=%s", (str_chat, str_user))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in unban_user: {e}")
+                logger.error(f"Error in unban_user: {e}", exc_info=True)
 
     def is_user_banned(self, chat_id, user_id):
         with self._read_guard():
@@ -2050,7 +2058,7 @@ class Database:
                     """, (now_str,))
                     return [dict(r) for r in c.fetchall()]
                 except Exception as e:
-                    print(f"Error in get_all_active_mutes: {e}")
+                    logger.error(f"Error in get_all_active_mutes: {e}", exc_info=True)
                     return []
 
     def get_all_active_bans(self):
@@ -2072,7 +2080,7 @@ class Database:
                     """, (now_str,))
                     return [dict(r) for r in c.fetchall()]
                 except Exception as e:
-                    print(f"Error in get_all_active_bans: {e}")
+                    logger.error(f"Error in get_all_active_bans: {e}", exc_info=True)
                     return []
 
     def log_infraction(self, chat_id, user_id, action_type, duration_seconds=None, reason=None, issued_by=None):
@@ -2091,7 +2099,7 @@ class Database:
                 )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in log_infraction: {e}")
+                logger.error(f"Error in log_infraction: {e}", exc_info=True)
 
     def get_user_infractions(self, chat_id, user_id, limit=10):
         with self._read_guard():
@@ -2129,7 +2137,7 @@ class Database:
                 )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in add_scheduled_message: {e}")
+                logger.error(f"Error in add_scheduled_message: {e}", exc_info=True)
 
     def get_pending_scheduled_messages(self):
         with self._read_guard():
@@ -2154,7 +2162,7 @@ class Database:
                 c.execute("UPDATE scheduled_messages SET status=%s WHERE id=%s", (status, message_id))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in update_scheduled_message_status: {e}")
+                logger.error(f"Error in update_scheduled_message_status: {e}", exc_info=True)
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # LOG SYSTEM
@@ -2168,7 +2176,7 @@ class Database:
                 c.execute("INSERT INTO logs (event) VALUES (%s)", (str(event),))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in log_event: {e}")
+                logger.error(f"Error in log_event: {e}", exc_info=True)
 
     def get_recent_logs(self, limit=50):
         with self._read_guard():
@@ -2191,7 +2199,7 @@ class Database:
                 c.execute("DELETE FROM logs")
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in clear_logs: {e}")
+                logger.error(f"Error in clear_logs: {e}", exc_info=True)
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # TRACKING SYSTEM CONFIG
@@ -2264,7 +2272,7 @@ class Database:
                 """, (str_id, messages_sent, links_shared, now, messages_sent, links_shared, now))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in update_user_stats: {e}")
+                logger.error(f"Error in update_user_stats: {e}", exc_info=True)
 
     def get_user_stats(self, user_id):
         with self._read_guard():
@@ -2301,7 +2309,7 @@ class Database:
                     """, (data.get('name'), data.get('username'), str_id))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in batch_update_users: {e}")
+                logger.error(f"Error in batch_update_users: {e}", exc_info=True)
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # UTILITY METHODS
@@ -2310,7 +2318,7 @@ class Database:
         """PostgreSQL is not file-based — replacing the database through a
         backup-file copy is not supported. Restore via pg_dump/psql outside
         this process instead."""
-        print("❌ replace_database is not supported on PostgreSQL — restore via pg_dump/psql outside this process.")
+        logger.error("❌ replace_database is not supported on PostgreSQL — restore via pg_dump/psql outside this process.")
         return False
 
     # CHAT ACTIVITY / RANKINGS SYSTEM
@@ -2404,7 +2412,7 @@ class Database:
 
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in track_chat_message: {e}")
+                logger.error(f"Error in track_chat_message: {e}", exc_info=True)
         return result
 
     def get_chat_rankings(self, chat_id, mode="overall", ref_key=None, limit=10, offset=0):
@@ -2454,7 +2462,7 @@ class Database:
                         """, (gid, limit, offset))
                     return [dict(r) for r in c.fetchall()]
                 except Exception as e:
-                    print(f"Error in get_chat_rankings: {e}")
+                    logger.error(f"Error in get_chat_rankings: {e}", exc_info=True)
                     return []
 
     def count_chat_rankings(self, chat_id, mode="overall", ref_key=None):
@@ -2475,7 +2483,7 @@ class Database:
                     row = c.fetchone()
                     return int(row["n"]) if row else 0
                 except Exception as e:
-                    print(f"Error in count_chat_rankings: {e}")
+                    logger.error(f"Error in count_chat_rankings: {e}", exc_info=True)
                     return 0
 
     def get_chat_total_messages(self, chat_id, mode="overall", ref_key=None):
@@ -2498,7 +2506,7 @@ class Database:
                     row = c.fetchone()
                     return int(row["n"]) if row else 0
                 except Exception as e:
-                    print(f"Error in get_chat_total_messages: {e}")
+                    logger.error(f"Error in get_chat_total_messages: {e}", exc_info=True)
                     return 0
 
     def get_user_chat_stats(self, chat_id, user_id, today_str, week_start):
@@ -2565,7 +2573,7 @@ class Database:
                         result["rank"] = (int(row["n"]) if row else 0) + 1
                     return result
                 except Exception as e:
-                    print(f"Error in get_user_chat_stats: {e}")
+                    logger.error(f"Error in get_user_chat_stats: {e}", exc_info=True)
                     return result
 
     def get_chat_group_stats(self, chat_id, today_str, week_start):
@@ -2622,7 +2630,7 @@ class Database:
                         }
                     return result
                 except Exception as e:
-                    print(f"Error in get_chat_group_stats: {e}")
+                    logger.error(f"Error in get_chat_group_stats: {e}", exc_info=True)
                     return result
 
     def reset_chat_user_stats(self, chat_id, user_id=None):
@@ -2648,7 +2656,7 @@ class Database:
                     c.execute("DELETE FROM chat_group_milestones WHERE group_id=%s", (gid,))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in reset_chat_user_stats: {e}")
+                logger.error(f"Error in reset_chat_user_stats: {e}", exc_info=True)
 
 # Initialize database instance
 
@@ -2692,7 +2700,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in register_group ({str_id}): {e}")
+                logger.error(f"Error in register_group ({str_id}): {e}", exc_info=True)
 
     def set_group_bot_admin(self, chat_id, is_admin):
         """Record whether the bot is an admin of a registered group."""
@@ -2713,7 +2721,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in set_group_bot_admin ({str_id}): {e}")
+                logger.error(f"Error in set_group_bot_admin ({str_id}): {e}", exc_info=True)
 
     def get_group_registration(self, chat_id):
         with self._read_guard():
@@ -2790,7 +2798,7 @@ class Database:
                 is_bot=is_bot,
             )
         except Exception as e:
-            print(f"Error in register_member (ensure_user {str_user}): {e}")
+            logger.error(f"Error in register_member (ensure_user {str_user}): {e}", exc_info=True)
         with self.lock:
             try:
                 c = self.conn.cursor()
@@ -2814,7 +2822,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in register_member ({str_user} @ {str_chat}): {e}")
+                logger.error(f"Error in register_member ({str_user} @ {str_chat}): {e}", exc_info=True)
 
     def update_member_membership(self, chat_id, user_id, membership_status, name=None, username=None,
                                  first_name=None, last_name=None, is_bot=None):
@@ -2841,7 +2849,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in mark_group_members_left ({str_id}): {e}")
+                logger.error(f"Error in mark_group_members_left ({str_id}): {e}", exc_info=True)
 
     def count_group_members(self, chat_id, status=None):
         with self._read_guard():
@@ -2929,7 +2937,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in request_sync_job ({str_id}): {e}")
+                logger.error(f"Error in request_sync_job ({str_id}): {e}", exc_info=True)
                 return None
 
     def set_sync_job_status(self, job_id, status, error=None, members_synced=None,
@@ -2972,7 +2980,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in set_sync_job_status (job {job_id}): {e}")
+                logger.error(f"Error in set_sync_job_status (job {job_id}): {e}", exc_info=True)
 
     def get_sync_job(self, job_id):
         with self._read_guard():
@@ -3050,7 +3058,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in mark_stale_sync_jobs: {e}")
+                logger.error(f"Error in mark_stale_sync_jobs: {e}", exc_info=True)
                 return 0
 
     def heartbeat_sync_job(self, job_id):
@@ -3114,7 +3122,7 @@ class Database:
                         "recent_jobs": recent_jobs,
                     }
                 except Exception as e:
-                    print(f"Error in get_sync_stats: {e}")
+                    logger.error(f"Error in get_sync_stats: {e}", exc_info=True)
                     return {
                         "total_users": 0, "total_groups": 0, "total_memberships": 0,
                         "active_jobs": 0, "success_jobs": 0, "failed_jobs": 0,
@@ -3155,7 +3163,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in reconcile_group_users ({str_id}): {e}")
+                logger.error(f"Error in reconcile_group_users ({str_id}): {e}", exc_info=True)
                 return 0
 
 db = Database()

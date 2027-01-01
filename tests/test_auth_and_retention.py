@@ -42,7 +42,11 @@ class AuthTests(unittest.TestCase):
         c = TestClient(appmod.app, follow_redirects=False)
         self.assertEqual(c.get("/api/users").status_code, 401)
         self.assertEqual(c.get("/leaderboard").status_code, 200)
-        self.assertEqual(c.get("/health").status_code, 200)
+        health = c.get("/health")
+        self.assertIn(health.status_code, (200, 503),
+                      "health must answer (200=DB up, 503=DB down), not error")
+        self.assertEqual(health.json().get("database"),
+                         "connected" if health.status_code == 200 else "unavailable")
 
     def test_session_is_signed_and_tamper_proof(self):
         appmod = _reload_app("s3cret")
@@ -82,7 +86,28 @@ class AuthTests(unittest.TestCase):
         c = TestClient(appmod.app, follow_redirects=False)
         self.assertEqual(c.get("/api/users").status_code, 503)
         self.assertEqual(c.get("/leaderboard").status_code, 200)
-        self.assertEqual(c.get("/health").status_code, 200)
+        health = c.get("/health")
+        self.assertIn(health.status_code, (200, 503),
+                      "health must answer (200=DB up, 503=DB down), not error")
+        self.assertEqual(health.json().get("database"),
+                         "connected" if health.status_code == 200 else "unavailable")
+
+    def test_health_reports_db_outage_as_503(self):
+        """A dead database must not report status=ok to healthchecks."""
+        appmod = _reload_app("s3cret")
+        c = TestClient(appmod.app, follow_redirects=False)
+        orig = appmod._db_alive_sync
+        try:
+            appmod._db_alive_sync = lambda: False
+            r = c.get("/health")
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(r.json().get("database"), "unavailable")
+            appmod._db_alive_sync = lambda: True
+            r = c.get("/health")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json().get("status"), "ok")
+        finally:
+            appmod._db_alive_sync = orig
 
     def test_login_rate_limited(self):
         appmod = _reload_app("s3cret")

@@ -180,5 +180,52 @@ class CheckConnThrottleTests(unittest.TestCase):
         self.assertEqual(pool.getconn_calls, 1)
 
 
+class SilentFailureTests(unittest.TestCase):
+    """A failed commit must not look like success; failures must be logged."""
+
+    def test_commit_failure_raises_and_logs(self):
+        from database import _Conn
+
+        class BadRaw(_FakeRaw):
+            def commit(self):
+                raise RuntimeError("serialization failure")
+
+        with self.assertLogs("database", level="ERROR") as cm:
+            with self.assertRaises(RuntimeError):
+                _Conn(BadRaw(1)).commit()
+        self.assertTrue(any("commit failed" in m for m in cm.output))
+
+    def test_rollback_failure_logs_without_raising(self):
+        from database import _Conn
+
+        class BadRaw(_FakeRaw):
+            def rollback(self):
+                raise RuntimeError("connection dead")
+
+        with self.assertLogs("database", level="ERROR"):
+            _Conn(BadRaw(1)).rollback()  # must not mask the original error
+
+    def test_broken_cursor_logs_error_with_traceback(self):
+        import database as dbmod
+
+        class ExplodingRaw(_FakeRaw):
+            def cursor(self, cursor_factory=None):
+                raise RuntimeError("cursor boom")
+
+        class ExplodingPool(_FakePool):
+            def getconn(self):
+                self.getconn_calls += 1
+                return ExplodingRaw(99)
+
+        dbmod._config_cache.clear()
+        db = _fake_db(ExplodingPool())
+        db._last_conn_check = time.time()  # _check_conn fast path trusts pool
+        with self.assertLogs("database", level="ERROR") as cm:
+            result = db.get_config()
+        self.assertEqual(result, {}, "fallback contract for callers is preserved")
+        self.assertTrue(any("get_config" in m and "cursor boom" in str(cm.records[i].exc_info[1])
+                            for i, m in enumerate(cm.output)))
+
+
 if __name__ == "__main__":
     unittest.main()
