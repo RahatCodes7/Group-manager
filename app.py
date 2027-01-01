@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import time as _time
 import threading
+from urllib.parse import urlparse
 from tictactoe import init_db
 from user_errors import friendly_error
 
@@ -142,6 +143,83 @@ def _admin_guard(request: Request):
     if request.headers.get("accept", "").startswith("text/html"):
         return RedirectResponse(url="/login", status_code=302)
     return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+
+
+def _cookie_secure(request: Request) -> bool:
+    """Whether to set the Secure flag on the admin session cookie.
+
+    ADMIN_COOKIE_SECURE=1/0 overrides explicitly. Otherwise Secure is set
+    when the request arrived over HTTPS directly or via X-Forwarded-Proto
+    (TLS-terminating proxies such as Render) — the previous scheme-only
+    check silently dropped Secure behind such proxies.
+    """
+    env = os.getenv("ADMIN_COOKIE_SECURE", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    if request.url.scheme == "https":
+        return True
+    return request.headers.get("x-forwarded-proto", "").strip().lower() == "https"
+
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data:; "
+        "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    ),
+}
+
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
+
+
+def _add_security_headers(response, request: Request):
+    """Baseline browser hardening headers (endpoints may override)."""
+    for key, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    if _cookie_secure(request):
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
+def _origin_is_same_site(request: Request) -> bool:
+    """True when Origin/Referer (when present) matches this request's Host.
+
+    Browsers always send Origin on POSTs, and the dashboard's own fetch()
+    calls are same-site, so legitimate traffic passes. Non-browser API
+    clients send neither header and are allowed through (the session cookie
+    is HttpOnly + SameSite=Lax, so a cross-site form post cannot ride it
+    without a matching Origin).
+    """
+    host = request.headers.get("host", "")
+    for header in ("origin", "referer"):
+        value = request.headers.get(header, "").strip()
+        if not value:
+            continue
+        try:
+            parsed = urlparse(value)
+        except Exception:
+            return False
+        if parsed.netloc and host and parsed.netloc != host:
+            return False
+    return True
+
+
+def _csrf_guard(request: Request):
+    """403 for cross-site state-changing requests carrying the admin cookie."""
+    if not ADMIN_PASSWORD or request.method in _SAFE_METHODS:
+        return None
+    if not _is_admin_authenticated(request):
+        return None  # unauthenticated requests are already rejected/redirected
+    if not _origin_is_same_site(request):
+        return JSONResponse({"ok": False, "error": "Cross-site request rejected"},
+                            status_code=403)
+    return None
 
 
 # ─────────────────────────────────────────────────────────────
@@ -279,7 +357,10 @@ async def admin_auth_middleware(request: Request, call_next):
     """
     guard = _admin_guard(request)
     if guard is not None:
-        return guard
+        return _add_security_headers(guard, request)
+    csrf = _csrf_guard(request)
+    if csrf is not None:
+        return _add_security_headers(csrf, request)
     response = await call_next(request)
     # Transparent upgrade: an admin still holding the old static cookie gets a
     # signed, expiring session on their next request.
@@ -287,10 +368,10 @@ async def admin_auth_middleware(request: Request, call_next):
         response.set_cookie(
             SESSION_COOKIE, _new_session_cookie_value(),
             httponly=True, max_age=SESSION_TTL_SECONDS, samesite="lax",
-            secure=request.url.scheme == "https",
+            secure=_cookie_secure(request),
         )
         response.delete_cookie("admin_auth")
-    return response
+    return _add_security_headers(response, request)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -369,11 +450,33 @@ _login_attempts = {}
 _login_lock = threading.Lock()
 
 
+def _trusted_proxy_count() -> int:
+    try:
+        return max(0, int(os.getenv("TRUSTED_PROXY_COUNT", "0").strip() or "0"))
+    except ValueError:
+        return 0
+
+
 def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """Best-effort real client IP for login throttling.
+
+    X-Forwarded-For is honored only when TRUSTED_PROXY_COUNT > 0 (the
+    number of trusted proxy hops in front of this app — 1 on Render): the
+    entry that many hops back is used, so client-supplied spoofed entries
+    prepended to the header are ignored. Without trusted proxies the
+    header is attacker-controlled and ignored entirely (previously the
+    first entry was trusted unconditionally, letting attackers reset
+    their throttle bucket per request).
+    """
+    peer = request.client.host if request.client else ""
+    hops = _trusted_proxy_count()
+    if hops > 0:
+        fwd = [p.strip() for p in
+               request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+        chain = fwd + ([peer] if peer else [])
+        if chain:
+            return chain[max(0, len(chain) - 1 - hops)]
+    return peer or "unknown"
 
 
 def _login_throttled(ip: str) -> bool:
@@ -387,6 +490,12 @@ def _login_throttled(ip: str) -> bool:
 def _record_login_failure(ip: str):
     with _login_lock:
         _login_attempts.setdefault(ip, []).append(_time.time())
+        if len(_login_attempts) > 10000:  # bound memory: prune stale, then oldest
+            cutoff = _time.time() - _LOGIN_WINDOW_SECONDS
+            for k in [k for k, v in _login_attempts.items() if not v or v[-1] < cutoff]:
+                _login_attempts.pop(k, None)
+            while len(_login_attempts) > 10000:
+                _login_attempts.pop(next(iter(_login_attempts)), None)
 
 
 @app.post("/login")
@@ -407,7 +516,7 @@ async def login_action(request: Request, password: str = Form("")):
         resp.set_cookie(
             SESSION_COOKIE, _new_session_cookie_value(),
             httponly=True, max_age=SESSION_TTL_SECONDS, samesite="lax",
-            secure=request.url.scheme == "https",
+            secure=_cookie_secure(request),
         )
         resp.delete_cookie("admin_auth")
         return resp
@@ -415,8 +524,10 @@ async def login_action(request: Request, password: str = Form("")):
     _record_login_failure(ip)
     return RedirectResponse(url="/login?error=1", status_code=303)
 
-@app.get("/logout")
+@app.post("/logout")
 async def logout():
+    # POST-only: a GET that mutates state is a CSRF/logout-CSRF vector
+    # (any site could log the admin out with an <img> tag).
     resp = RedirectResponse(url="/login", status_code=302)
     resp.delete_cookie(SESSION_COOKIE)
     resp.delete_cookie("admin_auth")
