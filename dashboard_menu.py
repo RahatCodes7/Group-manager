@@ -719,36 +719,51 @@ def _nav_buttons(parent=None, main=True):
 # ─────────────────────────────────────────────────────────────
 
 def build_main_menu_text(first_name="there"):
-    bot_name = _bot_name()
+    bot_name = html.escape(_bot_name())
     version = _bot_version()
     first = html.escape(str(first_name or "there"))
-    text = (
-        f"🎉 WELCOME!\n\n"
-        f"Hey <b>{first}</b> 👋\n\n"
-        f"Welcome to <b>{html.escape(bot_name)}</b> 💕\n\n"
-        f"Explore the available features below:\n\n"
-        f"🛡 {html.escape(bot_name)} group management &amp; moderation\n"
-        f"📊 Chat activity &amp; leaderboard\n"
-        f"🎮 Tic-Tac-Toe\n"
-        f"⚙️ Advanced administration tools\n\n"
-        f"✨ <b>{html.escape(bot_name)}</b> 💕{f' v{html.escape(version)}' if version else ''}"
+    ver = f" v{html.escape(version)}" if version else ""
+    div = "─" * 17
+    return (
+        f"✨ <b>{bot_name}</b>{ver}\n"
+        f"{div}\n\n"
+        f"👋 Hey <b>{first}</b>!\n\n"
+        f"Welcome to <b>{bot_name}</b> — your group command center 💕\n\n"
+        f"<b>What I can do</b>\n"
+        f"🛡 &nbsp;Group management &amp; moderation\n"
+        f"📊 &nbsp;Chat activity &amp; leaderboards\n"
+        f"🎮 &nbsp;Tic-Tac-Toe games\n"
+        f"⚙️ &nbsp;Advanced administration tools\n\n"
+        f"<i>👇 Tap a button below to explore.</i>"
     )
-    return text
+
+
+def _website_url():
+    """Public dashboard URL for the main menu, or "" when not configured."""
+    for key in ("PUBLIC_URL", "LEADERBOARD_URL", "RENDER_EXTERNAL_URL"):
+        val = (os.getenv(key) or "").strip().rstrip("/")
+        if val.startswith(("https://", "http://")):
+            return val
+    return ""
 
 
 def build_main_menu_markup(bot):
     username = _bot_username(bot)
     rows = [
         [
-            _btn("⚙️ Commands", "dm:commands", style=_STYLE_PRIMARY),
+            _btn("📚 Commands", "dm:commands", style=_STYLE_PRIMARY),
             _btn("❔ Help", "dm:help", style=_STYLE_PRIMARY),
         ],
         [
             _btn("✨ About", "dm:about", style=_STYLE_PRIMARY),
             _btn("👨‍💻 Developer", "dm:dev", style=_STYLE_PRIMARY),
         ],
-        [_btn("📢 Updates", "dm:updates", style=_STYLE_PRIMARY)],
     ]
+    tail = [_btn("📢 Updates", "dm:updates", style=_STYLE_PRIMARY)]
+    website = _website_url()
+    if website:
+        tail.append(InlineKeyboardButton("🌐 Website", url=website, style=_STYLE_PRIMARY))
+    rows.append(tail)
     if username:
         rows.append([
             InlineKeyboardButton(
@@ -769,16 +784,16 @@ _PAGE_SIZE = 6
 
 def _commands_index_text():
     cat_map = _commands_by_category()
+    total = sum(len(v) for v in cat_map.values())
     lines = [
-        "<b>⚙️ COMMAND DIRECTORY</b>",
+        "<b>📚 COMMAND DIRECTORY</b>",
+        f"<i>{total} commands · {len(cat_map)} categories</i>",
+        "─" * 17,
         "",
-        "Choose a category to browse the commands,",
-        "with descriptions, usage, examples and permissions:",
+        "Pick a category to browse commands with",
+        "descriptions, usage, examples and permissions:",
         "",
     ]
-    total = sum(len(v) for v in cat_map.values())
-    lines.append(f"📚 <b>{total}</b> commands across <b>{len(cat_map)}</b> categories")
-    lines.append("")
     lines.append("<i>Every listed command is registered in the bot's source — nothing is invented.</i>")
     return "\n".join(lines)
 
@@ -812,7 +827,8 @@ def _commands_category_text(cat, page):
     label, _desc = _COMMAND_CATEGORIES.get(cat, (cat.upper(), ""))
     lines = [
         f"<b>{label}</b>",
-        f"<i>Page {page + 1} of {total_pages} — {len(commands)} command(s)</i>",
+        f"<i>{len(commands)} command(s) · page {page + 1} of {total_pages}</i>",
+        "─" * 17,
         "",
     ]
     for cmd in page_items:
@@ -928,8 +944,10 @@ _HELP_CATEGORIES = [
 ]
 
 _HELP_INDEX_TEXT = (
-    "<b>❔ HELP CENTER</b>\n\n"
-    "Choose a topic to get detailed instructions,\n"
+    "<b>❔ HELP CENTER</b>\n"
+    + "─" * 17
+    + "\n\n"
+    "Pick a topic for detailed instructions,\n"
     "real command examples and practical guidance.\n\n"
     "<i>Nothing here is invented — every command and feature listed "
     "exists in the bot right now.</i>"
@@ -959,9 +977,9 @@ def _help_index_markup():
 
 
 def _help_page_text(key):
-    for k, _label, text in _HELP_CATEGORIES:
+    for k, label, text in _HELP_CATEGORIES:
         if k == key:
-            return text
+            return f"<b>{label}</b>\n{'─' * 17}\n\n{text}"
     return "<b>❓ Help</b>\n\nThis topic is not available."
 
 
@@ -981,29 +999,23 @@ def _about_text(bot):
     dev_name = _developer_name()
     dev_username = _developer_username()
     running = _is_bot_running()
-    features = [
-        "🛡 Group management &amp; moderation",
-        "📊 Chat activity &amp; leaderboard",
-        "🎮 Tic-Tac-Toe",
-        "🤖 Auto-moderation, CAPTCHA &amp; auto-reply filters",
-        "📈 Per-group chat activity &amp; leaderboards",
-    ]
     lines = [
-        f"<b>ℹ️ ABOUT {html.escape(name)}</b>",
+        f"<b>✨ ABOUT {html.escape(name.upper())}</b>",
+        "─" * 17,
         "",
         f"📛 <b>Name:</b> {html.escape(name)}",
-        "📝 <b>Description:</b> Interactive group management &amp; moderation bot with a live interactive dashboard.",
     ]
     if version:
         lines.append(f"📦 <b>Version:</b> {html.escape(version)}")
     lines += [
         "",
-        "<b>✨ Main Features:</b>",
-    ]
-    for f in features:
-        lines.append(f"  • {f}")
-    lines += [
+        "<b>✨ Main features</b>",
+        "🛡 &nbsp;Group management &amp; moderation",
+        "📊 &nbsp;Chat activity &amp; leaderboards",
+        "🎮 &nbsp;Tic-Tac-Toe",
+        "🤖 &nbsp;Auto-moderation, CAPTCHA &amp; auto-reply filters",
         "",
+        "<b>🧩 Under the hood</b>",
         "💬 <b>Chat types:</b> Private, Group &amp; Supergroup",
         "🗄️ <b>Database:</b> PostgreSQL (persistent)",
         "🔧 <b>Engine:</b> pyTelegramBotAPI + FastAPI dashboard",
@@ -1011,14 +1023,11 @@ def _about_text(bot):
     if dev_name or dev_username:
         who = dev_name or f"@{dev_username}"
         lines.append(f"👨‍💻 <b>Developer:</b> {html.escape(who)}")
-    status = "Running" if running else "Not running"
-    lines.append(f"🟢 <b>Status:</b> {status}")
-    lines += [
-        "",
-        f"🕒 <b>Rendered:</b> {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
-    ]
+    lines.append(
+        f"{'🟢' if running else '🔴'} <b>Status:</b> {'Running' if running else 'Not running'}")
+    lines.append(
+        f"🕒 <b>Rendered:</b> {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
     return "\n".join(lines)
-
 
 def _developer_text(bot):
     name = _developer_name()
@@ -1032,6 +1041,7 @@ def _developer_text(bot):
 
     lines = [
         "<b>👨‍💻 DEVELOPER</b>",
+        "─" * 17,
         "",
     ]
     if name:
@@ -1089,6 +1099,7 @@ def _updates_text():
     changelog = _update_changelog()
     lines = [
         "<b>📢 UPDATES</b>",
+        "─" * 17,
         "",
         (f"📦 <b>Current version:</b> {html.escape(version)}" if version else "📦 <b>Current version:</b> Not configured"),
         "",

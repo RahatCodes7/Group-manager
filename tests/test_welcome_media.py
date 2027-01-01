@@ -98,7 +98,7 @@ class WelcomeMediaTests(unittest.TestCase):
             dashboard_menu.send_start_dashboard(self.bot, self.message)
         texts = self.bot.calls("send_message")
         self.assertEqual(len(texts), 1)
-        self.assertIn("WELCOME", texts[0][1][1])
+        self.assertIn("Welcome to", texts[0][1][1])
 
     def test_animation_dispatch(self):
         with self._env("https://example.com/clip.gif", "animation"):
