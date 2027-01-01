@@ -548,8 +548,8 @@ input:checked+.mini-slider:before{transform:translateX(18px);}
               <td style="color:var(--text-muted);font-size:0.8rem;">{{ g.last_active or '—' }}</td>
               <td>
                 <div class="action-pills">
-                  <button class="btn btn-ghost btn-sm" onclick="quickGroupMsg('{{ gid }}', '{{ g.name }}')" title="Send message">💬</button>
-                  <button class="btn btn-cyan btn-sm" onclick="openGroupManage('{{ gid }}', '{{ g.name|e }}')" title="Advanced Manage">⚙️</button>
+                  <button class="btn btn-ghost btn-sm" onclick="quickGroupMsg({{ gid|jsattr }}, {{ g.name|jsattr }})" title="Send message">💬</button>
+                  <button class="btn btn-cyan btn-sm" onclick="openGroupManage({{ gid|jsattr }}, {{ g.name|jsattr }})" title="Advanced Manage">⚙️</button>
                   <button class="btn btn-ghost btn-sm" onclick="openLocksManage('{{ gid }}')" title="Granular Locks">🔐</button>
                   <button class="btn btn-warning btn-sm" onclick="quickLock('{{ gid }}', 'lock')" title="Lock group">🔒</button>
                   <button class="btn btn-success btn-sm" onclick="quickLock('{{ gid }}', 'unlock')" title="Unlock group">🔓</button>
@@ -1258,6 +1258,14 @@ input:checked+.mini-slider:before{transform:translateX(18px);}
 <script>
 // Single canonical HTML escaper — used by every dynamic innerHTML path.
 function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+// Escape a value for a single-quoted JS string literal inside an HTML
+// attribute / inline handler: JS-escape first, then HTML-escape. esc()
+// alone is NOT safe here — '&#39;' is entity-decoded back to ' before
+// the handler executes, which broke out of the string (stored XSS).
+function escjs(v){return esc(String(v==null?'':v).replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/\n/g,'\\n').replace(/\r/g,'\\r'));}
+// Dataset helpers: values travel via data-* attributes (HTML-escaped by
+// esc()) and are read back with .dataset — no JS-string interpolation.
+function dataAttrs(obj){return Object.entries(obj).map(([k,v])=>` data-${k}="${esc(v)}"`).join('');}
 
 // ── TOAST ──
 (function(){
@@ -1330,7 +1338,7 @@ async function refreshSync(){
     if(activeEl){
       if(d.active_groups && d.active_groups.length){
         activeEl.innerHTML = d.active_groups.map(j =>
-          `<span class="badge badge-cyan">${j.chat_id} ${j.status}</span>`
+          `<span class="badge badge-cyan">${esc(j.chat_id)} ${esc(j.status)}</span>`
         ).join(' ');
       }else{
         activeEl.textContent = 'None';
@@ -1646,12 +1654,12 @@ async function refreshModerations(){
     } else {
       mBody.innerHTML = d.mutes.map(m => `
         <tr>
-          <td><strong>${esc(m.user_name || 'User')}</strong><br><small class="text-muted">${m.user_id}</small></td>
-          <td><strong>${esc(m.group_name || 'Group')}</strong><br><small class="text-muted">${m.chat_id}</small></td>
+          <td><strong>${esc(m.user_name || 'User')}</strong><br><small class="text-muted">${esc(m.user_id)}</small></td>
+          <td><strong>${esc(m.group_name || 'Group')}</strong><br><small class="text-muted">${esc(m.chat_id)}</small></td>
           <td><code>${esc(m.reason || 'None')}</code></td>
           <td>${esc(m.muted_by || 'Admin')}</td>
-          <td><span class="badge badge-warning">${m.unmute_at}</span></td>
-          <td><button class="btn btn-success btn-sm" onclick="revokeMute('${m.chat_id}', '${m.user_id}')">Revoke</button></td>
+          <td><span class="badge badge-warning">${esc(m.unmute_at)}</span></td>
+          <td><button class="btn btn-success btn-sm" data-act="revokeMute"${dataAttrs({chat: m.chat_id, user: m.user_id})}>Revoke</button></td>
         </tr>
       `).join('');
     }
@@ -1664,12 +1672,12 @@ async function refreshModerations(){
     } else {
       bBody.innerHTML = d.bans.map(b => `
         <tr>
-          <td><strong>${esc(b.user_name || 'User')}</strong><br><small class="text-muted">${b.user_id}</small></td>
-          <td><strong>${esc(b.group_name || 'Group')}</strong><br><small class="text-muted">${b.chat_id}</small></td>
+          <td><strong>${esc(b.user_name || 'User')}</strong><br><small class="text-muted">${esc(b.user_id)}</small></td>
+          <td><strong>${esc(b.group_name || 'Group')}</strong><br><small class="text-muted">${esc(b.chat_id)}</small></td>
           <td><code>${esc(b.reason || 'None')}</code></td>
           <td>${esc(b.banned_by || 'Admin')}</td>
-          <td><span class="badge badge-danger">${b.unban_at || 'Permanent'}</span></td>
-          <td><button class="btn btn-success btn-sm" onclick="revokeBan('${b.chat_id}', '${b.user_id}')">Revoke</button></td>
+          <td><span class="badge badge-danger">${esc(b.unban_at || 'Permanent')}</span></td>
+          <td><button class="btn btn-success btn-sm" data-act="revokeBan"${dataAttrs({chat: b.chat_id, user: b.user_id})}>Revoke</button></td>
         </tr>
       `).join('');
     }
@@ -1690,6 +1698,15 @@ async function revokeMute(chatId, userId){
     } else showToast('Error: ' + d.error, 'error');
   } catch(e) { showToast('Request failed', 'error'); }
 }
+
+// Delegated clicks for moderation revoke buttons (values via data-* only).
+document.addEventListener('click', function(ev){
+  const btn = ev.target.closest ? ev.target.closest('[data-act]') : null;
+  if(!btn) return;
+  const act = btn.getAttribute('data-act');
+  if(act === 'revokeMute') revokeMute(btn.dataset.chat, btn.dataset.user);
+  else if(act === 'revokeBan') revokeBan(btn.dataset.chat, btn.dataset.user);
+});
 
 async function revokeBan(chatId, userId){
   if(!confirm('Revoke this ban and unban the user?')) return;
@@ -1746,7 +1763,7 @@ async function loadAutomodGroupData(){
       bwList.innerHTML = badWords.map(w => `
         <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);">
           <span style="font-family:monospace;font-size:0.9rem;">${esc(w)}</span>
-          <button class="btn btn-danger btn-icon btn-sm" onclick="deleteBadWord('${esc(w)}')">✕</button>
+          <button class="btn btn-danger btn-icon btn-sm" onclick="deleteBadWord('${escjs(w)}')">✕</button>
         </div>
       `).join('');
     }
@@ -1762,7 +1779,7 @@ async function loadAutomodGroupData(){
         <tr>
           <td style="font-weight:600;"><code>${esc(k)}</code></td>
           <td>${esc(filters[k].text || 'Media Filter')}</td>
-          <td><button class="btn btn-danger btn-sm btn-icon" onclick="deleteFilter('${esc(k)}')">✕</button></td>
+          <td><button class="btn btn-danger btn-sm btn-icon" onclick="deleteFilter('${escjs(k)}')">✕</button></td>
         </tr>
       `).join('');
     }
@@ -1972,7 +1989,7 @@ function renderChatList(){
     const active=(c.chat_id===tgState.current?' active':'')+(c.message_count?'':' tg-chat-empty');
     const avatarTxt=tgIsGroup(c)?'👥':tgInitial(c.title);
     const prev=c.message_count?((c.last_user?esc(c.last_user)+': ':'')+esc(c.last_text||'')):'<i>No messages captured yet</i>';
-    return `<div class="tg-chat${active}" onclick="selectChat('${esc(c.chat_id)}')">
+    return `<div class="tg-chat${active}" onclick="selectChat('${escjs(c.chat_id)}')">
       <div class="tg-avatar" style="background:${tgColor(c.chat_id)}">${avatarTxt}</div>
       <div class="tg-chat-body">
         <div class="tg-chat-top"><span class="tg-chat-title">${esc(c.title)}</span><span class="tg-chat-time">${esc(tgShortTime(c.last_at_local))}</span></div>

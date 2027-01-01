@@ -348,6 +348,27 @@ os.makedirs("templates", exist_ok=True)
 templates = Jinja2Templates(directory="templates")
 
 
+def _js_attr_string(value) -> str:
+    """JSON string literal safe inside a double-quoted HTML attribute.
+
+    Used as `{{ value|jsattr }}` in inline handlers, e.g.
+    onclick="fn({{ gid|jsattr }}, {{ name|jsattr }})". `htmlsafe_json_dumps`
+    neutralizes <, >, &, ' (script-context safety); the `"` -> `&quot;`
+    pass keeps delimiters from terminating the attribute — browsers decode
+    the entities back to `"` before the handler runs, so JS receives the
+    exact original string. (The in-template |tojson|replace chain cannot
+    do this: autoescaping escapes the replacement text itself.)
+    """
+    from jinja2.utils import htmlsafe_json_dumps
+    from markupsafe import Markup
+    # str() first: Markup.replace() would escape the '&' in '&quot;'.
+    raw = str(htmlsafe_json_dumps(str(value or "")))
+    return Markup(raw.replace('"', "&quot;"))
+
+
+templates.env.filters["jsattr"] = _js_attr_string
+
+
 @app.middleware("http")
 async def admin_auth_middleware(request: Request, call_next):
     """Require the dashboard password for everything except public paths.
