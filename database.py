@@ -20,6 +20,8 @@ from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
 
+from env_parse import env_int
+
 # Load .env so DATABASE_URL is picked up even when running the bot standalone
 try:
     from dotenv import load_dotenv
@@ -232,6 +234,7 @@ class Database:
         self._checked_out_lock = threading.Lock()
         self._last_conn_check = 0.0
         self.lock = _OperationLock(on_outermost_exit=self._release_local_conn)
+        self._last_log_prune = 0.0
         # Lazy: do NOT connect/migrate here. `from database import db` used to
         # open a pool (and run DDL) at import time, so importing a handler
         # module in a test/script blocked on the network (15s timeout) and
@@ -1638,16 +1641,28 @@ class Database:
                         return {}
 
     def search_items(self, query):
+        q_raw = str(query or "")
+        if not q_raw.strip():
+            return {}, {}
+        # Escape LIKE wildcards so %, _ and \ in user input match literally
+        # (an unescaped "%" previously matched every row). Result capped.
+        esc = q_raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        q = f"%{esc}%"
         with self._read_guard():
             if not self._check_conn():
                 return {}, {}
             with self.lock:
                 try:
                     c = self.conn.cursor()
-                    q = f"%{query}%"
-                    c.execute("SELECT * FROM users WHERE user_id LIKE %s OR name LIKE %s OR username LIKE %s", (q, q, q))
+                    c.execute(
+                        "SELECT * FROM users WHERE user_id LIKE %s ESCAPE '\\' "
+                        "OR name LIKE %s ESCAPE '\\' OR username LIKE %s ESCAPE '\\' LIMIT 200",
+                        (q, q, q))
                     users = {row['user_id']: dict(row) for row in c.fetchall()}
-                    c.execute("SELECT * FROM groups WHERE chat_id LIKE %s OR name LIKE %s", (q, q))
+                    c.execute(
+                        "SELECT * FROM groups WHERE chat_id LIKE %s ESCAPE '\\' "
+                        "OR name LIKE %s ESCAPE '\\' LIMIT 200",
+                        (q, q))
                     groups = {row['chat_id']: dict(row) for row in c.fetchall()}
                     return users, groups
                 except Exception:
@@ -2204,8 +2219,29 @@ class Database:
                 c = self.conn.cursor()
                 c.execute("INSERT INTO logs (event) VALUES (%s)", (str(event),))
                 self.conn.commit()
+                self._maybe_prune_logs(c)
             except Exception as e:
                 logger.error(f"Error in log_event: {e}", exc_info=True)
+
+    def _maybe_prune_logs(self, c):
+        """Daily retention sweep for the dashboard event log (under self.lock).
+
+        The logs table is append-only by design (audit trail the dashboard
+        reads newest-first), which previously grew without bound. Mirrors
+        the message-log retention: LOG_RETENTION_DAYS (default 30; 0 = keep
+        forever). At most one sweep per process per day, piggybacked on
+        log_event so no extra thread/timer is needed.
+        """
+        now = _time.time()
+        if now - getattr(self, "_last_log_prune", 0.0) < 86400:
+            return
+        self._last_log_prune = now
+        days = env_int("LOG_RETENTION_DAYS", 30)
+        if days <= 0:
+            return
+        c.execute("DELETE FROM logs WHERE timestamp < now() - make_interval(days => %s)",
+                  (int(days),))
+        self.conn.commit()
 
     def get_recent_logs(self, limit=50):
         with self._read_guard():
