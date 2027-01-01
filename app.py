@@ -22,7 +22,7 @@ import time as _time
 import threading
 from urllib.parse import urlparse
 from tictactoe import init_db
-from user_errors import friendly_error
+from user_errors import friendly_error, telegram_retry_after
 from env_parse import env_int
 import logging
 
@@ -841,34 +841,62 @@ async def update_settings_alerts(
 @app.post("/api/broadcast")
 async def broadcast(
     message: str = Form(""),
-    target:  str = Form("groups"),
+    target: str = Form("groups"),
 ):
     if not bot_manager.bot:
         return RedirectResponse(url="/?error=BotNotRunning", status_code=303)
 
-    try:
-        targets = list(
-            await run_blocking(db.get_all_users).keys() if target == "users"
-            else await run_blocking(db.get_all_groups).keys()
-        )
-        count = 0
-        for tid in targets:
-            try:
-                await run_blocking(bot_manager.bot.send_message, 
-                    int(tid),
-                    f"📢 <b>BROADCAST</b>\n\n{html.escape(message)}",
-                    parse_mode="HTML"
-                )
-                count += 1
-                await asyncio.sleep(0.05)
-            except Exception:
-                pass
+    text = (message or "").strip()
+    if not text:
+        return RedirectResponse(url="/?error=BroadcastEmpty", status_code=303)
 
-        await run_blocking(db.log_event, f"📢 Broadcast sent to {count} {target}")
-        return RedirectResponse(url=f"/?success=BroadcastSentTo{count}", status_code=303)
-    except Exception as e:
-        friendly_error(e)  # Log details without exposing them in the redirect.
+    try:
+        loader = db.get_all_users if target == "users" else db.get_all_groups
+        targets = list((await run_blocking(loader)).keys())
+    except Exception:
+        logger.exception(f"Broadcast: could not load {target} list")
         return RedirectResponse(url="/?error=BroadcastFailed", status_code=303)
+
+    # The form promises HTML (<b>, <i>, <code>, <a>): send it as HTML
+    # first, and only fall back to escaped plain text when Telegram
+    # rejects the markup. Both variants respect Telegram's 4096-char
+    # message limit — an over-long broadcast previously failed for
+    # EVERY recipient and looked like nothing happened.
+    html_text = f"📢 <b>BROADCAST</b>\n\n{text}"[:4096]
+    plain_text = f"📢 BROADCAST\n\n{html.escape(text)}"[:4096]
+
+    async def _deliver(chat_id):
+        """Send to one chat: HTML first, escaped fallback, one 429 retry."""
+        for body in (html_text, plain_text):
+            try:
+                await run_blocking(bot_manager.bot.send_message, chat_id, body, parse_mode="HTML")
+                return True
+            except Exception as e:
+                wait = telegram_retry_after(e)
+                if wait is not None:
+                    await asyncio.sleep(min(wait, 60))
+                    try:
+                        await run_blocking(bot_manager.bot.send_message, chat_id, body, parse_mode="HTML")
+                        return True
+                    except Exception:
+                        pass
+        return False
+
+    sent = failed = 0
+    for tid in targets:
+        try:
+            chat_id = int(tid)
+        except (TypeError, ValueError):
+            failed += 1
+            continue
+        if await _deliver(chat_id):
+            sent += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.05)  # stay under Telegram's ~30 msg/s bot limit
+
+    await run_blocking(db.log_event, f"📢 Broadcast sent to {sent}/{len(targets)} {target} ({failed} failed)")
+    return RedirectResponse(url=f"/?success=BroadcastSentTo{sent}", status_code=303)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -994,7 +1022,7 @@ async def sync_data():
     if not bot_manager.bot:
         return RedirectResponse(url="/?error=BotNotRunning", status_code=303)
     try:
-        groups = list(await run_blocking(db.get_all_groups).keys())
+        groups = list((await run_blocking(db.get_all_groups)).keys())
     except Exception as e:
         friendly_error(e)  # Log details without exposing them in the redirect.
         return RedirectResponse(url="/?error=SyncFailed", status_code=303)
@@ -1542,7 +1570,7 @@ async def api_message_chats():
                 "last_at": "", "last_at_local": "",
             }
     except Exception as e:
-        print(f"messages: could not list groups/users: {e}")
+        logger.warning(f"messages: could not list groups/users: {e}")
 
     # Chats with real messages first (newest activity), then empty ones by name.
     active = sorted([c for c in chats.values() if c["message_count"]], key=lambda c: c["last_at"], reverse=True)

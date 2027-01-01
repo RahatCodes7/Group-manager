@@ -104,7 +104,8 @@ Messages viewer). Because of that, an unprotected dashboard is a data leak.
 5. **Serve over HTTPS** (Render/Railway do). The session cookie is marked
    `Secure` automatically when the request arrives over HTTPS.
 6. **Never share `BOT_TOKEN`.** One `getUpdates` consumer per token — a
-   duplicate deployment causes 409 conflicts and the bot backs off.
+   the bot enforces this with a DB polling lease — a second instance
+   refuses to start polling instead of causing 409 conflicts.
 
 Login is rate-limited (5 failures / 5 min / IP) and sessions are HMAC-signed
 with a server-enforced expiry (`ADMIN_SESSION_HOURS`, default 720h). Changing

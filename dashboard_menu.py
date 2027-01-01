@@ -22,11 +22,13 @@ no fake release notes.
 """
 
 import html
+import io
 import logging
 import os
 import re
 import threading
 import time
+import urllib.request
 from datetime import datetime, timezone
 
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -1184,11 +1186,55 @@ def _main_menu_markup(bot):
 # /start handler — welcome media + dashboard (private chat)
 # ─────────────────────────────────────────────────────────────
 
+# Bot API media-upload ceiling; welcome media larger than this cannot
+# be sent even as an upload, so the text dashboard is the fallback.
+_WELCOME_MEDIA_MAX_BYTES = 50 * 1024 * 1024
+_WELCOME_MEDIA_DOWNLOAD_TIMEOUT = 20
+
+
+def _shorten_url(url, limit=80):
+    url = str(url)
+    return url if len(url) <= limit else url[:limit - 3] + "..."
+
+
+def _download_welcome_media(url):
+    """Download remote welcome media for re-upload to Telegram.
+
+    Telegram's own URL fetcher rejects plenty of real-world URLs
+    (Facebook/graph.org CDN hotlink rules, expired signed links, files
+    over the URL-fetch size limit) — the send then fails and only the
+    text dashboard appears. Fetching server-side and uploading the
+    bytes bypasses all three failure modes. Operator-configured URL
+    only (http/https); returns BytesIO at position 0, or None when the
+    download is not possible (the caller then falls back to text).
+    """
+    if not str(url).lower().startswith(("http://", "https://")):
+        return None
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0 (compatible; GroupManagerBot/1.0)"})
+    try:
+        with urllib.request.urlopen(req, timeout=_WELCOME_MEDIA_DOWNLOAD_TIMEOUT) as resp:
+            data = resp.read(_WELCOME_MEDIA_MAX_BYTES + 1)
+    except Exception as e:
+        logger.warning(f"Welcome media download failed for {_shorten_url(url)}: {e}")
+        return None
+    if not data:
+        logger.warning(f"Welcome media download returned no data for {_shorten_url(url)}")
+        return None
+    if len(data) > _WELCOME_MEDIA_MAX_BYTES:
+        logger.warning(
+            f"Welcome media for {_shorten_url(url)} exceeds the "
+            f"{_WELCOME_MEDIA_MAX_BYTES // (1024 * 1024)}MB Telegram upload limit; "
+            "sending text dashboard instead")
+        return None
+    return io.BytesIO(data)
+
+
 def send_start_dashboard(bot, message):
     """Send the interactive dashboard in private chat.
 
-    Media is optional — if WELCOME_MEDIA is unset, or the media send fails,
-    a text dashboard is sent instead.
+    Media is optional — if WELCOME_MEDIA is unset, or the media send
+    fails both by URL and by upload, a text dashboard is sent instead.
     """
     first_name = getattr(message.from_user, "first_name", "there") if message.from_user else "there"
     text = build_main_menu_text(first_name)
@@ -1198,17 +1244,29 @@ def send_start_dashboard(bot, message):
     media_type = _welcome_media_type()
 
     if media:
+        sender = {"video": bot.send_video,
+                  "animation": bot.send_animation,
+                  "photo": bot.send_photo}[media_type]
         try:
-            if media_type == "video":
-                bot.send_video(message.chat.id, media, caption=text, reply_markup=markup, parse_mode="HTML")
-                return
-            if media_type == "animation":
-                bot.send_animation(message.chat.id, media, caption=text, reply_markup=markup, parse_mode="HTML")
-                return
-            bot.send_photo(message.chat.id, media, caption=text, reply_markup=markup, parse_mode="HTML")
+            sender(message.chat.id, media, caption=text, reply_markup=markup, parse_mode="HTML")
             return
         except Exception as e:
-            logger.warning(f"Welcome media send failed, falling back to text: {e}")
+            logger.warning(
+                f"Welcome {media_type} send by URL failed for {_shorten_url(media)}: {e}; "
+                "retrying with a server-side download + upload")
+        uploaded = _download_welcome_media(media)
+        if uploaded is not None:
+            try:
+                sender(message.chat.id, uploaded, caption=text, reply_markup=markup, parse_mode="HTML")
+                return
+            except Exception as e:
+                logger.warning(
+                    f"Welcome {media_type} upload failed for {_shorten_url(media)}: {e}; "
+                    "sending text dashboard instead")
+        else:
+            logger.warning(
+                f"Welcome {media_type} unavailable for {_shorten_url(media)}; "
+                "sending text dashboard instead")
 
     try:
         bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")

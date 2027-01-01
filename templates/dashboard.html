@@ -1275,6 +1275,7 @@ function dataAttrs(obj){return Object.entries(obj).map(([k,v])=>` data-${k}="${e
   if(e){
     const errors={
       BroadcastFailed:"Could not send the broadcast. Please try again and check that the bot is running.",
+      BroadcastEmpty:"Write a broadcast message first.",
       ScanFailed:"Could not scan the group. Please check the bot's permissions and try again.",
       SyncFailed:"Could not start the sync. Check the group ID and bot permissions, then try again.",
       AddFailed:"Could not add the item. Please check the details and try again.",
