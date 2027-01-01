@@ -3149,6 +3149,89 @@ class Database:
                 except Exception:
                     pass
 
+    # ── Polling lease (one getUpdates consumer per token) ─────────
+    def _ensure_bot_lease_table(self, c):
+        c.execute("""CREATE TABLE IF NOT EXISTS bot_polling_lease (
+            id INTEGER PRIMARY KEY,
+            instance_id TEXT NOT NULL,
+            heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+
+    def acquire_bot_lease(self, stale_seconds=120, instance_id=None):
+        """Claim the polling lease if it is free, ours, or stale.
+
+        Telegram allows exactly ONE getUpdates consumer per bot token;
+        a second poller (duplicate deploy, leftover process) causes
+        409 conflicts and stolen updates. Returns True when this
+        instance holds the lease afterwards. Raises RuntimeError when
+        the database is unavailable (callers may fail open).
+        """
+        instance_id = instance_id or PROCESS_INSTANCE_ID
+        if not self._check_conn():
+            raise RuntimeError("database unavailable")
+        with self.lock:
+            try:
+                c = self.conn.cursor()
+                self._ensure_bot_lease_table(c)
+                c.execute(
+                    """INSERT INTO bot_polling_lease (id, instance_id, heartbeat_at)
+                       VALUES (1, %s, now())
+                       ON CONFLICT (id) DO UPDATE
+                         SET instance_id = EXCLUDED.instance_id, heartbeat_at = now()
+                       WHERE bot_polling_lease.heartbeat_at < now() - make_interval(secs => %s)
+                          OR bot_polling_lease.instance_id = EXCLUDED.instance_id
+                       RETURNING instance_id""",
+                    (instance_id, int(stale_seconds)))
+                acquired = c.fetchone() is not None
+                self.conn.commit()
+                return acquired
+            except Exception:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
+                raise
+
+    def refresh_bot_lease(self, instance_id=None):
+        """Extend our polling lease. False means another instance owns it."""
+        instance_id = instance_id or PROCESS_INSTANCE_ID
+        if not self._check_conn():
+            raise RuntimeError("database unavailable")
+        with self.lock:
+            try:
+                c = self.conn.cursor()
+                self._ensure_bot_lease_table(c)
+                c.execute(
+                    "UPDATE bot_polling_lease SET heartbeat_at = now() "
+                    "WHERE id = 1 AND instance_id = %s", (instance_id,))
+                held = c.rowcount == 1
+                self.conn.commit()
+                return held
+            except Exception:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
+                raise
+
+    def bot_lease_owner(self):
+        """Current lease owner as {'instance_id', 'heartbeat_at'} or None."""
+        if not self._check_conn():
+            return None
+        with self.lock:
+            try:
+                c = self.conn.cursor()
+                self._ensure_bot_lease_table(c)
+                c.execute("SELECT instance_id, heartbeat_at FROM bot_polling_lease WHERE id = 1")
+                row = c.fetchone()
+                self.conn.commit()
+                return dict(row) if row else None
+            except Exception:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
+                return None
+
     def get_sync_stats(self):
         with self._read_guard():
             """Dashboard payload: registration totals + job counters + last sync."""

@@ -6,6 +6,7 @@ FakeDB is a small stateful in-memory stand-in for database.Database covering
 the moderation/warning surface the handlers use. No network, no Postgres.
 """
 import threading
+import time
 from types import SimpleNamespace
 
 
@@ -221,6 +222,8 @@ class FakeDB:
         self.expired_mutes = []
         self.expired_bans = []
         self.pending_captchas = []
+        self.lease_owner = None
+        self.lease_heartbeat = 0.0
         self.users = {}      # user_id -> {"name":..., "first_name":...}
 
     def _rec(self, name, *a, **kw):
@@ -242,6 +245,30 @@ class FakeDB:
 
     def log_event(self, event):
         self.logs.append(str(event))
+
+    # polling lease (one getUpdates consumer per token) ----------------
+    def acquire_bot_lease(self, stale_seconds=120, instance_id=None):
+        instance_id = instance_id or "fake-instance"
+        now = time.time()
+        if (self.lease_owner is None or self.lease_owner == instance_id
+                or now - self.lease_heartbeat >= stale_seconds):
+            self.lease_owner = instance_id
+            self.lease_heartbeat = now
+            return True
+        return False
+
+    def refresh_bot_lease(self, instance_id=None):
+        instance_id = instance_id or "fake-instance"
+        if self.lease_owner == instance_id:
+            self.lease_heartbeat = time.time()
+            return True
+        return False
+
+    def bot_lease_owner(self):
+        if self.lease_owner is None:
+            return None
+        return {"instance_id": self.lease_owner,
+                "heartbeat_at": self.lease_heartbeat}
 
     def ensure_user(self, *a, **kw):
         self._rec("ensure_user", *a, **kw)

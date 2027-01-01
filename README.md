@@ -355,7 +355,7 @@ python -m uvicorn app:app --host 0.0.0.0 --port 8000
 ## 🛠️ Development Notes
 
 - Handlers are registered through `register_handlers(bot)` / `register_chat_handlers(bot)`.
-- `bot_manager.py` detects Telegram `409 Conflict` errors (duplicate polling instance) and backs off with a clear diagnostic instead of crash-looping.
+- `bot_manager.py` detects Telegram `409 Conflict` errors (duplicate polling instance) and backs off with a clear diagnostic instead of crash-looping; a DB polling lease also makes any duplicate instance refuse to start polling at all.
 - All dynamic user names in messages are HTML-escaped before rendering.
 - The leaderboard image returns `None` when a group has no activity — the bot gracefully falls back to a text message.
 - Ranking anti-spam is independent of moderation anti-spam — it only affects leaderboard counting, not message deletion.

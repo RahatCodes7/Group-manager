@@ -1,7 +1,7 @@
 import threading
 import telebot
 from telebot import apihelper
-from database import db
+from database import db, PROCESS_INSTANCE_ID
 from duration import parse_duration_secs
 import logging
 import time
@@ -25,6 +25,13 @@ class BotManager:
         # Serialises start_bot/stop_bot so two concurrent dashboard requests
         # cannot spawn two pollers/schedulers for the same token.
         self._lifecycle_lock = threading.RLock()
+        # Polling-lease identity: unique per manager object so two
+        # BotManager instances in one process (tests, double wiring)
+        # still exclude each other, while a same-manager restart
+        # re-acquires instantly.
+        self._instance_id = f"{PROCESS_INSTANCE_ID}:{id(self):x}"
+        self._lease_unverified = False
+        self._lease_lost_logged = False
 
     def _join_scheduler(self, timeout=10):
         """Stop and join the current scheduler thread (no-op when absent)."""
@@ -70,6 +77,38 @@ class BotManager:
             # and therefore always exit instead of being resurrected.
             self._stop_event = threading.Event()
             self._scheduler_stop = threading.Event()
+            self._lease_lost_logged = False
+            # Telegram allows exactly ONE getUpdates consumer per token;
+            # a second poller (duplicate deploy, leftover process)
+            # causes 409 conflicts and stolen updates. Claim the DB
+            # polling lease first and refuse to start without it.
+            try:
+                leased = db.acquire_bot_lease(instance_id=self._instance_id)
+            except Exception as e:
+                logger.warning(f"Polling lease check unavailable ({e}); "
+                               "starting without duplicate-instance protection")
+                leased = True
+                self._lease_unverified = True
+            else:
+                self._lease_unverified = False
+            if not leased:
+                owner = {}
+                try:
+                    owner = db.bot_lease_owner() or {}
+                except Exception:
+                    pass
+                logger.error(
+                    "❌ Another bot instance is already polling with this token "
+                    f"(instance={owner.get('instance_id', '?')}, last heartbeat "
+                    f"{owner.get('heartbeat_at', '?')}). Refusing to start a "
+                    "second poller — Telegram allows only one getUpdates "
+                    "consumer per token (409 Conflict otherwise). "
+                    "Stop the other instance first.")
+                try:
+                    db.log_event("🚫 Bot start refused: another instance is already polling (duplicate-instance protection)")
+                except Exception:
+                    pass
+                return False
             # Middleware lets the Message Log observe every incoming message
             # without consuming it (see message_log/capture.py). Must be set before TeleBot().
             apihelper.ENABLE_MIDDLEWARE = True
@@ -133,6 +172,46 @@ class BotManager:
                 stop_event.wait(5)
         logger.info("Bot polling thread stopped.")
 
+    def _refresh_polling_lease(self):
+        """Keep the single-poller lease; stop polling if it was taken over.
+
+        Returns True when this instance holds the lease (normal sweep),
+        False when another instance owns it (caller skips the sweep).
+        Database errors mid-run fail open (True) with a warning — only a
+        definitive "owned by someone else" answer stops our polling,
+        which is what prevents 409 update-stealing.
+        """
+        if getattr(self, "_lease_unverified", False):
+            return True
+        try:
+            held = db.refresh_bot_lease(instance_id=self._instance_id)
+        except Exception as e:
+            logger.warning(f"Polling lease refresh failed ({e}); continuing")
+            return True
+        if held:
+            self._lease_lost_logged = False
+            return True
+        if not self._lease_lost_logged:
+            self._lease_lost_logged = True
+            logger.error(
+                "❌ Polling lease taken over by another instance — stopping "
+                "polling to avoid 409 conflicts. Stop the duplicate instance, "
+                "then restart the bot from the dashboard.")
+            try:
+                db.log_event("🚫 Polling lease lost to another instance; polling stopped (duplicate-instance protection)")
+            except Exception:
+                pass
+        try:
+            self._stop_event.set()
+        except Exception:
+            pass
+        try:
+            if self.bot is not None:
+                self.bot.stop_polling()
+        except Exception:
+            pass
+        return False
+
     def _run_scheduler(self, stop_event=None):
         """Background scheduler for auto-unmute and auto-unban.
 
@@ -143,6 +222,12 @@ class BotManager:
         logger.info("Auto-unmute scheduler started.")
         while not stop_event.is_set():
             try:
+                if not self._refresh_polling_lease():
+                    # Lease held by another instance: skip this sweep so
+                    # expiries are not processed by two instances (the
+                    # owning instance handles them).
+                    stop_event.wait(30)
+                    continue
                 # Check for expired mutes
                 expired_mutes = db.get_expired_mutes()
                 for mute in expired_mutes:
