@@ -342,7 +342,7 @@ python -m uvicorn app:app --host 0.0.0.0 --port 8000
 | `BOT_NAME` | `MISS WAGURI` | Bot display name — welcome card, About page, join instructions |
 | `BOT_VERSION` | *(hidden)* | Bot version — omit to hide the version line (never fabricated) |
 | `BOT_USERNAME` | *(live)* | Bot @username for the Add-to-Group deep link (defaults to the live Telegram username) |
-| `WELCOME_MEDIA` / `WELCOME_MEDIA_TYPE` | *(text)* | Welcome media (`photo`/`video`/`animation`) sent with the dashboard — text fallback on failure |
+| `WELCOME_MEDIA` / `WELCOME_MEDIA_TYPE` | *(text)* | Welcome media (`photo`/`video`/`animation`) sent with the dashboard — auto download+upload retry when Telegram cannot fetch the URL, then text fallback |
 | `DEVELOPER_NAME` / `DEVELOPER_USERNAME` / `DEVELOPER_URL` | *(hidden)* | Developer page — hidden when unconfigured |
 | `SUPPORT_URL` | *(hidden)* | Support contact URL (developer page) — hidden when unconfigured |
 | `UPDATE_CHANNEL_URL` | `SUPPORT_CHANNEL` | Updates-channel URL (username or full URL) on the Updates page |
