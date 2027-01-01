@@ -49,10 +49,19 @@ class DocumentationConsistencyTests(unittest.TestCase):
     def test_new_env_vars_are_documented(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
-        for var in ("AUTH_REQUIRE_PASSWORD", "OWNER_ID", "ADMIN_SESSION_HOURS"):
+        for var in ("AUTH_REQUIRE_PASSWORD", "OWNER_ID", "ADMIN_SESSION_HOURS",
+                    "TRUSTED_PROXY_COUNT", "ADMIN_COOKIE_SECURE",
+                    "ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL", "LOG_RETENTION_DAYS"):
             with self.subTest(var=var):
                 self.assertIn(var, readme)
                 self.assertIn(var, env_example)
+
+    def test_license_file_present(self):
+        license_path = ROOT / "LICENSE"
+        self.assertTrue(license_path.exists(), "LICENSE file missing (Dockerfile declares MIT)")
+        text = license_path.read_text(encoding="utf-8")
+        self.assertIn("MIT License", text)
+        self.assertIn("Permission is hereby granted", text)
 
     def test_deploy_guide_has_security_checklist(self):
         guide = (ROOT / "DEPLOY_GUIDE.md").read_text(encoding="utf-8")

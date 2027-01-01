@@ -108,7 +108,10 @@ Messages viewer). Because of that, an unprotected dashboard is a data leak.
 
 Login is rate-limited (5 failures / 5 min / IP) and sessions are HMAC-signed
 with a server-enforced expiry (`ADMIN_SESSION_HOURS`, default 720h). Changing
-`ADMIN_PASSWORD` invalidates every existing session.
+`ADMIN_PASSWORD` invalidates every existing session. Behind a reverse proxy
+(Render etc.) set `TRUSTED_PROXY_COUNT=1` so the throttle keys on the real
+client IP instead of the proxy's; the session cookie also picks up `Secure`
+from `X-Forwarded-Proto: https` (override with `ADMIN_COOKIE_SECURE`).
 
 ## 🔤 Fonts (leaderboard image)
 
