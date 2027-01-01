@@ -1,14 +1,49 @@
-# Fully-pinned lock file — regenerated from a verified environment.
-# Use for reproducible deploys:  pip install -r requirements.lock
+# Fully-pinned lock file (transitive closure of requirements.txt) —
+# regenerated from the verified test environment. Use for reproducible
+# deploys:  pip install -r requirements.lock
+#
+# Regenerate after dependency changes: resolve requirements.txt in a
+# clean venv and `pip freeze` the runtime set (drop dev tools such as
+# pytest). Every direct pin must satisfy requirements.txt — enforced
+# by tests/test_suite_health.py::test_lock_pins_satisfy_requirements_txt.
 
-fastapi==0.165.2
-uvicorn==0.56.0
-pyTelegramBotAPI==4.38.0
-jinja2==3.1.6
-pydantic==2.14.4
-python-multipart==0.0.34
-aiofiles==25.1.0
-python-dotenv==1.2.4
+aiofiles==24.1.0
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiosignal==1.4.0
+annotated-doc==0.0.7
+annotated-types==0.9.0
+anyio==4.17.0
+attrs==26.2.0
 captcha==0.7.1
-Pillow==13.0.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+click==8.5.1
+fastapi==0.170.9
+frozenlist==1.8.0
+h11==0.16.0
+httptools==0.9.0
+idna==3.22
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+multidict==7.3.0
+opentelemetry-api==1.46.2
+pillow==13.0.0
+propcache==0.5.4
 psycopg2-binary==2.9.13
+pydantic==2.14.4
+pydantic_core==2.50.5
+pyTelegramBotAPI==4.38.1
+python-dotenv==1.2.5
+python-multipart==0.0.37
+PyYAML==6.0.5
+requests==2.34.2
+starlette==1.11.2
+typing_extensions==4.16.0
+typing-inspection==0.4.5
+urllib3==2.8.1
+uvicorn==0.58.0
+uvloop==0.24.0
+watchfiles==1.3.0
+websockets==17.4
+yarl==1.25.1

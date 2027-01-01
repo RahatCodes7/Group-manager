@@ -7,7 +7,6 @@ restart (sleep + up to a 15s join) — stalled the whole loop, including
 """
 import ast
 import inspect
-import threading
 import time
 import unittest
 

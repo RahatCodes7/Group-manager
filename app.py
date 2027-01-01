@@ -1501,7 +1501,7 @@ async def download_database():
 
 @app.get("/api/messages/chats")
 async def api_message_chats():
-    from message_log import serialize_message, format_sent_at, iso_utc
+    from message_log import format_sent_at, iso_utc
     rows = await run_blocking(db.list_message_conversations, limit=5000)
     chats = {}
     for r in rows:

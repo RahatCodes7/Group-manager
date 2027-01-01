@@ -20,7 +20,6 @@ from memory_guard import BoundDict, BoundedDequeMap
 import logging
 import os
 import time as _time
-import collections
 import html
 import threading
 import re

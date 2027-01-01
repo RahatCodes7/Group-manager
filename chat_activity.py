@@ -14,7 +14,6 @@ This module does not modify any existing bot feature. It plugs into the bot
 through `register_chat_handlers(bot)` and `track_group_message(bot, message)`.
 """
 
-import collections
 import html
 import io
 import logging

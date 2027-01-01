@@ -31,7 +31,7 @@ class DependencyPinTests(unittest.TestCase):
     """Deps must not be unbounded `>=` (bug: any rebuild could jump a major)."""
 
     def test_every_requirement_has_an_upper_bound_or_is_pinned(self):
-        import pathlib, re
+        import pathlib
         req = (pathlib.Path(__file__).resolve().parent.parent / "requirements.txt").read_text()
         for line in req.splitlines():
             line = line.split("#")[0].strip()
@@ -41,6 +41,37 @@ class DependencyPinTests(unittest.TestCase):
                 "<" in line or "==" in line,
                 f"unbounded dependency (no upper bound / pin): {line}",
             )
+
+    def test_lock_pins_satisfy_requirements_txt(self):
+        """Every direct lock pin must satisfy requirements.txt specifiers.
+
+        Regression: the hand-edited lock once pinned aiofiles==25.1.0
+        against txt's <25.0, so Docker (lock) and CI (txt) ran different
+        dependency sets than the tested ranges allowed.
+        """
+        import pathlib
+        try:
+            from packaging.requirements import Requirement
+            from packaging.version import Version
+        except ImportError:
+            self.skipTest("packaging not installed")
+        root = pathlib.Path(__file__).resolve().parent.parent
+        specs = {}
+        for line in (root / "requirements.txt").read_text().splitlines():
+            line = line.split("#")[0].strip()
+            if line:
+                r = Requirement(line)
+                specs[r.name.lower()] = r.specifier
+        for line in (root / "requirements.lock").read_text().splitlines():
+            line = line.split("#")[0].strip()
+            if "==" not in line:
+                continue
+            name, _, ver = line.partition("==")
+            key = name.strip().lower()
+            if key in specs:
+                self.assertTrue(
+                    specs[key].contains(Version(ver.strip()), prereleases=True),
+                    f"{name}=={ver.strip()} violates requirements.txt ({specs[key]})")
 
     def test_lock_file_covers_every_runtime_dependency(self):
         import pathlib, re

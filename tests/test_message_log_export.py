@@ -226,7 +226,6 @@ class ExportEndpointStreamingTests(unittest.TestCase):
         self.assertEqual([row[9] for row in parsed[1:]], ["msg-1", "msg-2", "msg-3"])
 
     def test_json_export_streams_with_count(self):
-        import json as _json
         r = self._client().get(f"/api/messages/export?chat_id={self.CHAT}&format=json")
         self.assertEqual(r.status_code, 200, r.text[:300])
         payload = r.json()

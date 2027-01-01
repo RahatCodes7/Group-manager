@@ -17,7 +17,6 @@ chat_member events) — it never claims to have imported every member.
 import threading
 import logging
 import time
-from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
 
