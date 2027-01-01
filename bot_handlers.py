@@ -11,7 +11,7 @@ from chat_activity import register_chat_handlers, track_group_message, get_today
 from duration import parse_duration, format_seconds  # noqa: F401  (re-exported; used + shared)
 from message_log import register_message_log
 from filter_media import serialize_filter, send_filter
-from user_errors import friendly_error
+from user_errors import friendly_error, telegram_retry_after
 from memory_guard import BoundDict, BoundedDequeMap
 
 # NOTE: tic-tac-toe tables are initialized at startup (app lifespan /
@@ -1369,21 +1369,30 @@ def register_handlers(bot):
         users = db.get_all_users()
         sent = 0
         failed = 0
+        text = (f"<b>🚀 Join Our Main Group!</b>\n\n"
+                f"Click the button below to join the main group:\n"
+                f"{link}")
+        markup = InlineKeyboardMarkup()
+        markup.row(InlineKeyboardButton("🚀 Join Main Group", url=link))
+
+        def _send(uid):
+            bot.send_message(int(uid), text, reply_markup=markup, parse_mode="HTML")
+
         for uid in users:
             try:
-                markup = InlineKeyboardMarkup()
-                markup.row(InlineKeyboardButton("🚀 Join Main Group", url=link))
-                bot.send_message(
-                    int(uid),
-                    f"<b>🚀 Join Our Main Group!</b>\n\n"
-                    f"Click the button below to join the main group:\n"
-                    f"{link}",
-                    reply_markup=markup,
-                    parse_mode="HTML"
-                )
+                _send(uid)
                 sent += 1
-            except Exception:
-                failed += 1
+            except Exception as e:
+                wait = telegram_retry_after(e)
+                if wait is None:
+                    failed += 1
+                else:
+                    _time.sleep(min(wait, 60))
+                    try:
+                        _send(uid)
+                        sent += 1
+                    except Exception:
+                        failed += 1
             _time.sleep(0.05)  # avoid rate limits
         try:
             bot.send_message(

@@ -1,7 +1,35 @@
 """Safe, actionable messages for common Telegram and service errors."""
 import logging
+import re
 
 logger = logging.getLogger(__name__)
+
+
+def telegram_retry_after(error, default=5):
+    """Seconds to wait before retrying a Telegram 429, or None if not a 429.
+
+    Telebot's ApiException carries the server response in different
+    shapes across versions (``error_code``/``result_json`` in some,
+    ``result`` in others), so every known carrier is checked, plus
+    the human-readable "retry after N" text.
+    """
+    text = str(error)
+    if getattr(error, "error_code", None) != 429 and "429" not in text \
+            and "too many requests" not in text.lower() \
+            and "retry after" not in text.lower():
+        return None
+    for carrier in (getattr(error, "result_json", None),
+                    getattr(error, "result", None)):
+        if isinstance(carrier, dict):
+            params = carrier.get("parameters") or {}
+            try:
+                return max(0, int(params.get("retry_after")))
+            except (TypeError, ValueError):
+                pass
+    match = re.search(r"retry after\s+(\d+)", text, re.IGNORECASE)
+    if match:
+        return int(match.group(1))
+    return default
 
 
 def friendly_error(error):
