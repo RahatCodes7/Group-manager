@@ -54,9 +54,44 @@ def _auth_locked() -> bool:
 
 
 def _password_verifier_v1() -> str:
-    """Legacy cookie value (pre-session), kept only so existing sessions are
-    not kicked out on upgrade; replaced by a signed session on next request."""
+    """Legacy static cookie value (pre-session). It never expires on its own,
+    so it is honored only inside the ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL
+    window (see _legacy_cookie_accepted) and then upgraded to a signed,
+    expiring session. Outside the window it is rejected outright."""
     return hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest()
+
+
+def _legacy_cookie_accepted() -> bool:
+    """True while the legacy admin_auth cookie may still be honored.
+
+    ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL is a unix timestamp or an ISO-8601
+    UTC datetime. Unset/invalid/past => the legacy cookie is dead and only
+    signed sessions authenticate. Read per-call so the deadline can be
+    extended or revoked without a restart.
+    """
+    raw = os.getenv("ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL", "").strip()
+    if not raw:
+        return False
+    try:
+        deadline = float(raw)
+    except ValueError:
+        try:
+            from datetime import datetime, timezone
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        deadline = dt.timestamp()
+    return _time.time() < deadline
+
+
+def _legacy_cookie_valid(request: Request) -> bool:
+    """True when the request carries the correct legacy admin_auth value."""
+    if not ADMIN_PASSWORD:
+        return False
+    legacy = request.cookies.get("admin_auth", "")
+    return bool(legacy) and hmac.compare_digest(legacy, _password_verifier_v1())
 
 
 def _session_valid(request: Request) -> bool:
@@ -88,8 +123,7 @@ def _is_admin_authenticated(request: Request) -> bool:
         return not AUTH_REQUIRE_PASSWORD  # no password + fail-closed => deny
     if _session_valid(request):
         return True
-    legacy = request.cookies.get("admin_auth", "")
-    if legacy and hmac.compare_digest(legacy, _password_verifier_v1()):
+    if _legacy_cookie_accepted() and _legacy_cookie_valid(request):
         return True
     return False
 
@@ -383,15 +417,22 @@ async def admin_auth_middleware(request: Request, call_next):
     if csrf is not None:
         return _add_security_headers(csrf, request)
     response = await call_next(request)
-    # Transparent upgrade: an admin still holding the old static cookie gets a
-    # signed, expiring session on their next request.
-    if ADMIN_PASSWORD and request.cookies.get("admin_auth") and not request.cookies.get(SESSION_COOKIE):
-        response.set_cookie(
-            SESSION_COOKIE, _new_session_cookie_value(),
-            httponly=True, max_age=SESSION_TTL_SECONDS, samesite="lax",
-            secure=_cookie_secure(request),
-        )
-        response.delete_cookie("admin_auth")
+    # Transparent upgrade inside the migration window: a *valid* legacy
+    # cookie is exchanged for a signed, expiring session exactly once.
+    # (Previously any admin_auth cookie — even garbage, even on public
+    # paths like /health — was exchanged for a valid session.)
+    if ADMIN_PASSWORD and request.cookies.get("admin_auth"):
+        if _legacy_cookie_accepted() and _legacy_cookie_valid(request) \
+                and not _session_valid(request):
+            response.set_cookie(
+                SESSION_COOKIE, _new_session_cookie_value(),
+                httponly=True, max_age=SESSION_TTL_SECONDS, samesite="lax",
+                secure=_cookie_secure(request),
+            )
+            response.delete_cookie("admin_auth")
+        elif not _legacy_cookie_accepted():
+            # Migration over: actively clear the dead credential.
+            response.delete_cookie("admin_auth")
     return _add_security_headers(response, request)
 
 
