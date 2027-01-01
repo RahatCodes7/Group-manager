@@ -12,12 +12,19 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def _registered_commands():
-    src = (ROOT / "bot_handlers.py").read_text(encoding="utf-8")
-    src += (ROOT / "chat_activity.py").read_text(encoding="utf-8")
+    """The real command registry: run both registrars against a FakeBot and
+    collect the commands they actually register (no source-pattern guessing)."""
+    try:
+        from tests.fake_telegram import FakeBot
+    except ImportError:
+        from fake_telegram import FakeBot
+    import bot_handlers
+    import chat_activity
     cmds = set()
-    for m in re.finditer(r"commands=\[([^\]]+)\]", src):
-        for c in re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)):
-            cmds.add(c.lower())
+    for register in (bot_handlers.register_handlers, chat_activity.register_chat_handlers):
+        bot = FakeBot()
+        register(bot)
+        cmds.update(bot.registered_commands())
     return cmds
 
 

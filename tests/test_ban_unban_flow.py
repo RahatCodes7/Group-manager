@@ -1,4 +1,4 @@
-"""The /ban -> /banlist -> /unban trio (the user's original complaint).
+"""Behavioral /ban -> /banlist -> /unban flow tests (user's original complaint).
 
 Bugs this locks down:
   1. `/ban` never called `db.ban_user`, so `/banlist` said "No active bans"
@@ -7,112 +7,138 @@ Bugs this locks down:
      row. The periodic sweeper then "auto-unbanned" the same user again and
      posted a second, duplicate Auto-Unban message.
   3. `/unban` had no pre-check: unbanning a user who was not banned still
-     reported "has been unbanned", which is confusing.
+     reported "has been unbanned".
 
-The handler-level tests use a fake `bot` and fake `db`, so they run without a
-database or network. DB-level round-trips live in test_moderation_state.
+These invoke the REAL handler functions (captured from register_handlers)
+against FakeBot/FakeDB — no source-substring assertions. DB-level round
+trips (permanent rows, NULL unban_at semantics) live in test_moderation_state.
 """
-import re
-import sys
-import types
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parent.parent
-SOURCE = (ROOT / "bot_handlers.py").read_text(encoding="utf-8")
+import bot_handlers
+from user_errors import friendly_error
 
+try:
+    from tests.fake_telegram import FakeBot, FakeDB, make_callback, make_message, make_user, reply_to
+except ImportError:
+    from fake_telegram import FakeBot, FakeDB, make_callback, make_message, make_user, reply_to
 
-def _function_body(name, src=SOURCE):
-    """Extract the source of a top-level `def name` inside a handler function."""
-    m = re.search(rf"(?m)^(\s*)def {re.escape(name)}\(.*?(?=^\1(?:@|def |\S))", src, re.S)
-    return m.group(0) if m else ""
-
-
-class BanPersistenceTests(unittest.TestCase):
-    def test_ban_cmd_persists_to_database(self):
-        body = _function_body("cmd_ban")
-        self.assertTrue(body, "cmd_ban not found")
-        self.assertIn("db.ban_user(", body,
-                      "/ban must persist the ban or /banlist stays empty")
-
-    def test_ban_cmd_is_permanent(self):
-        body = _function_body("cmd_ban")
-        self.assertIn("duration_seconds=None", body,
-                      "/ban must write unban_at=NULL, not a temp expiry")
-
-    def test_banlist_reads_persisted_bans(self):
-        body = _function_body("cmd_banlist")
-        self.assertIn("db.get_bans(", body)
-
-    def test_banlist_labels_permanent_bans(self):
-        body = _function_body("cmd_banlist")
-        self.assertIn("'Permanent'", body,
-                      "NULL unban_at must render as 'Permanent'")
+ADMIN = make_user(999, "Admin", "admin")
+TARGET = make_user(555, "Bad", "bad")
+CHAT_ID = -1001
 
 
-class UnbanBehaviourTests(unittest.TestCase):
-    def test_unban_cmd_has_a_precheck(self):
-        body = _function_body("cmd_unban")
-        self.assertIn("is_user_banned(", body,
-                      "/unban must check state before claiming success")
-        self.assertIn("not banned", body.lower(),
-                      "/unban must tell the admin when there was nothing to lift")
+class _HandlerTestBase(unittest.TestCase):
+    def setUp(self):
+        self.fakedb = FakeDB()
+        self.bot = FakeBot(admin_ids={ADMIN.id})
+        bot_handlers.register_handlers(self.bot)
+        patcher = patch.object(bot_handlers, "db", self.fakedb)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def test_unban_cmd_clears_the_row(self):
-        body = _function_body("cmd_unban")
-        self.assertIn("db.unban_user(", body)
+    def _admin_reply_msg(self, text, target=TARGET):
+        return make_message(text, from_user=ADMIN, reply_to=reply_to(target))
 
-    def test_unban_button_clears_the_row(self):
-        body = _function_body("handle_unban_unmute")
-        self.assertIn("db.unban_user(", body,
-                      "button-unban must clear the row or the sweeper duplicates")
+    def _replies(self):
+        return [text for (_, _, text, _) in self.bot.sent]
 
-    def test_unban_button_refuses_double_unban(self):
-        body = _function_body("handle_unban_unmute")
-        self.assertIn("is_user_banned(", body)
-        self.assertIn("not banned", body.lower())
 
-    def test_unmute_clears_the_row(self):
-        body = _function_body("cmd_unmute")
-        self.assertIn("db.unmute_user(", body)
+class BanFlowTests(_HandlerTestBase):
+    def test_ban_persists_permanent_row(self):
+        handler = self.bot.find_command_handler("ban")
+        handler(self._admin_reply_msg("/ban spamming"))
+        self.assertEqual(len(self.bot.calls("ban_chat_member")), 1)
+        calls = self.fakedb.called("ban_user")
+        self.assertEqual(len(calls), 1, "/ban must persist via db.ban_user")
+        _, args, kwargs = calls[0]
+        self.assertEqual(str(args[1]), "555")
+        self.assertIsNone(kwargs.get("duration_seconds"),
+                          "/ban must be permanent (unban_at NULL)")
+        self.assertTrue(self.fakedb.is_user_banned(CHAT_ID, 555))
+        self.assertTrue(any("banned" in t.lower() for t in self._replies()))
 
-    def test_mute_persists(self):
-        body = _function_body("cmd_mute")
-        self.assertIn("db.mute_user(", body)
+    def test_mute_persists_permanent_row(self):
+        handler = self.bot.find_command_handler("mute")
+        handler(self._admin_reply_msg("/mute"))
+        self.assertEqual(len(self.bot.calls("restrict_chat_member")), 1)
+        calls = self.fakedb.called("mute_user")
+        self.assertEqual(len(calls), 1, "/mute must persist via db.mute_user")
+        self.assertIsNone(calls[0][2].get("duration_seconds"))
+        self.assertTrue(self.fakedb.is_user_muted(CHAT_ID, 555))
 
-    def test_unmute_button_clears_the_row(self):
-        body = _function_body("handle_unban_unmute")
-        self.assertIn("db.unmute_user(", body)
+    def test_banlist_shows_persisted_permanent_ban(self):
+        self.fakedb.ban_user(CHAT_ID, 555, duration_seconds=None, reason="spam")
+        self.fakedb.users[555] = {"first_name": "Bad"}
+        handler = self.bot.find_command_handler("banlist")
+        handler(make_message("/banlist", from_user=ADMIN))
+        text = " ".join(self._replies())
+        self.assertIn("555", text)
+        self.assertIn("Permanent", text, "NULL unban_at must render as Permanent")
+        self.assertIn("spam", text)
+
+
+class UnbanFlowTests(_HandlerTestBase):
+    def test_unban_when_not_banned_is_honest(self):
+        handler = self.bot.find_command_handler("unban")
+        handler(self._admin_reply_msg("/unban"))  # target status: member
+        text = " ".join(self._replies()).lower()
+        self.assertIn("not banned", text)
+        self.assertNotIn("has been unbanned", text)
+        for _, _, kw in self.bot.calls("unban_chat_member"):
+            self.assertTrue(kw.get("only_if_banned"),
+                            "nothing-to-lift path must use only_if_banned=True")
+
+    def test_unban_clears_persisted_row(self):
+        self.fakedb.ban_user(CHAT_ID, 555, duration_seconds=None, reason="spam")
+        self.bot.status_by_user[555] = "kicked"  # Telegram still shows banned state
+        handler = self.bot.find_command_handler("unban")
+        handler(self._admin_reply_msg("/unban"))
+        self.assertFalse(self.fakedb.is_user_banned(CHAT_ID, 555),
+                         "row must be cleared or the sweeper duplicates the unban")
+        self.assertEqual(len(self.bot.calls("unban_chat_member")), 1)
+        self.assertTrue(any("unbanned" in t.lower() for t in self._replies()))
+
+    def test_unban_button_clears_row_and_second_click_is_noop(self):
+        """Regression: button-unban must clear the row; a second click must
+        not re-report success (and must not re-fire the Telegram unban)."""
+        self.fakedb.ban_user(CHAT_ID, 555, duration_seconds=None, reason="spam")
+        self.bot.status_by_user[555] = "kicked"
+        handler = self.bot.find_callback_handler("unban_555")
+
+        handler(make_callback("unban_555"))
+        self.assertFalse(self.fakedb.is_user_banned(CHAT_ID, 555))
+        self.assertEqual(len(self.bot.calls("unban_chat_member")), 1)
+        answers = [c[1][1] for c in self.bot.calls("answer_callback_query")]
+        self.assertTrue(any("unbanned" in a.lower() for a in answers))
+
+        # Second click: user no longer banned anywhere.
+        self.bot.status_by_user[555] = "member"
+        handler(make_callback("unban_555", call_id="cb2"))
+        self.assertEqual(len(self.bot.calls("unban_chat_member")), 1,
+                         "second click re-fired the Telegram unban")
+        answers = [c[1][1] for c in self.bot.calls("answer_callback_query")]
+        self.assertTrue(any("not banned" in a.lower() for a in answers),
+                        f"second click should honestly say not banned: {answers}")
+
+    def test_unmute_button_clears_row(self):
+        self.fakedb.mute_user(CHAT_ID, 555, duration_seconds=3600, reason="spam")
+        handler = self.bot.find_callback_handler("unmute_555")
+        handler(make_callback("unmute_555"))
+        self.assertFalse(self.fakedb.is_user_muted(CHAT_ID, 555))
+        self.assertEqual(len(self.bot.calls("restrict_chat_member")), 1)
 
 
 class ErrorMappingTests(unittest.TestCase):
     def test_not_banned_error_is_friendly(self):
-        from user_errors import friendly_error
         msg = friendly_error(Exception("Bad Request: USER_IS_NOT_BANNED"))
         self.assertIn("not currently banned", msg.lower())
         self.assertNotIn("something went wrong", msg.lower())
 
     def test_participant_id_invalid_is_friendly(self):
-        from user_errors import friendly_error
         msg = friendly_error(Exception("Bad Request: PARTICIPANT_ID_INVALID"))
         self.assertNotIn("something went wrong", msg.lower())
-
-
-class PermanentMuteTests(unittest.TestCase):
-    DB = (ROOT / "database.py").read_text(encoding="utf-8")
-
-    def test_mute_user_allows_no_duration(self):
-        self.assertIn("duration_seconds=None", self.DB,
-                      "mute_user must accept permanent mutes")
-
-    def test_schema_allows_null_unmute_at(self):
-        self.assertIn("unmute_at TIMESTAMP,", self.DB)
-        self.assertIn("DROP NOT NULL", self.DB,
-                      "existing databases need the NOT NULL constraint removed")
-
-    def test_permanent_mute_is_active(self):
-        self.assertIn("unmute_at IS NULL OR unmute_at", self.DB,
-                      "is_user_muted/get_mutes must treat NULL as indefinite")
 
 
 if __name__ == "__main__":
