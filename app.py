@@ -241,6 +241,20 @@ async def run_blocking(fn, *args, **kwargs):
     return await run_in_threadpool(lambda: fn(*args, **kwargs))
 
 
+from fastapi.encoders import jsonable_encoder
+
+
+def _json_response(data, status_code=200):
+    """JSONResponse that survives real DB rows.
+
+    psycopg2 returns `datetime` objects for TIMESTAMP columns; plain
+    `JSONResponse(content=…)` uses `json.dumps` and raised TypeError
+    (500) on /api/users whenever any user row existed. `jsonable_encoder`
+    converts datetimes etc. to ISO strings first.
+    """
+    return JSONResponse(content=jsonable_encoder(data), status_code=status_code)
+
+
 # Leaderboard image: tiny TTL cache + a render concurrency cap so the public
 # endpoint cannot be used to burn CPU unboundedly.
 IMAGE_CACHE_TTL_SECONDS = int(os.getenv("LEADERBOARD_IMAGE_CACHE_SECONDS", "60").strip() or "60")
@@ -536,12 +550,12 @@ async def api_groups():
 
 @app.get("/api/users")
 async def api_users():
-    return JSONResponse(content=await run_blocking(db.get_all_users))
+    return _json_response(await run_blocking(db.get_all_users))
 
 
 @app.get("/api/warnings")
 async def api_warnings():
-    return JSONResponse(content=await run_blocking(db.get_warnings_leaderboard))
+    return _json_response(await run_blocking(db.get_warnings_leaderboard))
 
 
 
@@ -1079,7 +1093,7 @@ async def lock_status(chat_id: str):
 async def active_moderation():
     mutes = await run_blocking(db.get_all_active_mutes)
     bans = await run_blocking(db.get_all_active_bans)
-    return JSONResponse({"mutes": mutes, "bans": bans})
+    return _json_response({"mutes": mutes, "bans": bans})
 
 
 @app.post("/api/unmute")
@@ -1419,7 +1433,7 @@ async def api_sync_group(chat_id: str = Form("")):
 
 @app.get("/api/tracking/status")
 async def tracking_status():
-    return JSONResponse(await run_blocking(db.get_tracking_config))
+    return _json_response(await run_blocking(db.get_tracking_config))
 
 @app.post("/api/tracking/destination")
 async def set_tracking_destination(dest_id: str = Form("")):
@@ -1531,7 +1545,7 @@ async def api_rankings(chat_id: str, mode: str = "overall", limit: int = 10, off
         entries = await run_blocking(db.get_chat_rankings, chat_id, mode=mode, ref_key=ref_key, limit=limit, offset=offset)
         total = await run_blocking(db.get_chat_total_messages, chat_id, mode=mode, ref_key=ref_key)
         total_users = await run_blocking(db.count_chat_rankings, chat_id, mode=mode, ref_key=ref_key)
-        return JSONResponse({"ok": True, "entries": entries, "total": total, "total_users": total_users, "mode": mode})
+        return _json_response({"ok": True, "entries": entries, "total": total, "total_users": total_users, "mode": mode})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 
