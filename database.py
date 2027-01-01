@@ -133,30 +133,97 @@ _group_cache = _Cache(ttl=15)
 _config_cache = _Cache(ttl=60)
 
 
-class Database:
-    """PostgreSQL-backed database with a lazy per-thread connection pool."""
+class _OperationLock:
+    """Re-entrant lock that returns the calling thread's pooled DB connection
+    to the pool when the outermost ``with self.lock:`` block exits.
 
+    Previously ``conn`` was checked out per thread and *never* returned, so
+    every thread that ever touched the DB (dashboard threadpool workers,
+    short-lived sync-job threads, telebot handler threads) permanently pinned
+    one of the 12 pooled connections — after 12 such threads the pool was
+    exhausted even though no query was running. Releasing at outermost-lock
+    exit gives borrow-per-operation semantics without rewriting the ~95
+    ``with self.lock:`` methods: nested acquisitions (a DB method calling
+    another DB method) keep the same connection and transaction throughout.
+    """
+
+    def __init__(self, on_outermost_exit=None):
+        self._lock = threading.RLock()
+        self._local = threading.local()
+        self._on_outermost_exit = on_outermost_exit
+
+    def acquire(self, blocking=True, timeout=-1):
+        acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            self._local.depth = getattr(self._local, "depth", 0) + 1
+        return acquired
+
+    def release(self):
+        depth = getattr(self._local, "depth", 0)
+        if depth > 1:
+            self._local.depth = depth - 1
+            self._lock.release()
+            return
+        self._local.depth = 0
+        try:
+            if self._on_outermost_exit is not None:
+                self._on_outermost_exit()
+        finally:
+            self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+    def locked(self):
+        return self._lock.locked()
+
+    def _is_owned(self):
+        return self._lock._is_owned()
+
+
+class Database:
+    """PostgreSQL-backed database with a lazy, borrow-per-operation pool.
+
+    Connections are checked out of the pool for the duration of one locked
+    operation (see `_OperationLock`) and returned afterwards, instead of
+    being pinned to a thread for the process lifetime. Threads that bypass
+    `self.lock` (tictactoe) still get a per-thread checkout, but entries
+    belonging to dead threads are pruned and returned on the next borrow.
+    """
+
+    # How long `_check_conn` trusts the last successful SELECT 1 before
+    # re-verifying. The old behaviour borrowed a connection and ran SELECT 1
+    # on *every* DB call, under the global lock.
+    _CONN_CHECK_INTERVAL = 30.0
 
     @contextlib.contextmanager
     def _read_guard(self):
-        """Run a read-path block and guarantee the per-thread pooled connection
-        is returned with NO open transaction left behind, so DDL (e.g. the
+        """Run a read-path block and guarantee no per-thread connection is
+        left holding an open transaction afterwards, so DDL (e.g. the
         idempotent migration) and other connections never block on a stale
-        read lock."""
+        read lock. Rolls back and returns the connection only if this thread
+        actually borrowed one — blindly touching `self.conn` here (the old
+        behaviour) borrowed a fresh connection just to roll it back."""
         try:
             yield
         finally:
-            try:
-                self.conn.rollback()
-            except Exception:
-                pass
+            self._rollback_and_release_local()
 
     def __init__(self, db_path=None):
         # db_path is accepted for backward compatibility and ignored —
         # PostgreSQL is the only database; SQLite files are never created.
-        self.lock = threading.RLock()
-        self._pool = None
         self._local = threading.local()
+        self._pool = None
+        self._pool_lock = threading.Lock()
+        self._checked_out = {}            # thread ident -> _Conn
+        self._checked_out_lock = threading.Lock()
+        self._last_conn_check = 0.0
+        self.lock = _OperationLock(on_outermost_exit=self._release_local_conn)
         if self._connect():
             try:
                 self._migrate()
@@ -168,6 +235,8 @@ class Database:
     # Pool lifecycle
     # ----------------------------------------------------------
     def _ensure_pool(self):
+        if self._pool is not None:
+            return self._pool
         if not _PG_AVAILABLE:
             raise RuntimeError("psycopg2 is not installed. Install psycopg2-binary.")
         if not DATABASE_URL:
@@ -176,23 +245,115 @@ class Database:
                 "set DATABASE_URL in the environment or in .env (e.g. "
                 "postgresql://user:password@host:5432/database)."
             )
-        if self._pool is None:
-            self._pool = ThreadedConnectionPool(
-                2, 12,
-                DATABASE_URL,
-                connect_timeout=15,
-            )
-        return self._pool
+        with self._pool_lock:
+            if self._pool is None:
+                self._pool = ThreadedConnectionPool(
+                    2, 12,
+                    DATABASE_URL,
+                    connect_timeout=15,
+                )
+            return self._pool
+
+    def _borrow_conn(self, pool, timeout=15.0):
+        """Borrow a raw connection, waiting briefly if the pool is momentarily
+        exhausted (connections are returned at every operation end, so this
+        is a transient state). Dead threads' checkouts are pruned first."""
+        deadline = _time.time() + timeout
+        while True:
+            try:
+                return pool.getconn()
+            except Exception as e:
+                if "exhaust" not in str(e).lower() or _time.time() >= deadline:
+                    raise
+                self._prune_dead_connections()
+                _time.sleep(0.05)
+
+    def _prune_dead_connections(self):
+        """Return pooled connections whose owning thread has exited.
+
+        Short-lived threads (sync jobs, telebot handler threads) that borrowed
+        outside `self.lock` (tictactoe) would otherwise leak their connection
+        forever: `threading.local()` entries die with the thread, but the
+        raw pooled connection does not come back on its own."""
+        current = threading.get_ident()
+        alive = {t.ident for t in threading.enumerate() if t.is_alive()}
+        with self._checked_out_lock:
+            stale = [ident for ident in self._checked_out
+                     if ident != current and ident not in alive]
+            stale_conns = [self._checked_out.pop(ident) for ident in stale]
+        pool = self._pool
+        for conn in stale_conns:
+            try:
+                conn.raw.rollback()
+            except Exception:
+                pass
+            try:
+                if pool is not None:
+                    pool.putconn(conn.raw)
+                else:
+                    conn.raw.close()
+            except Exception:
+                try:
+                    conn.raw.close()
+                except Exception:
+                    pass
+
+    def _local_conn_if_any(self):
+        with self._checked_out_lock:
+            return self._checked_out.get(threading.get_ident())
+
+    def _release_local_conn(self, ident=None):
+        """Return this thread's checked-out connection (if any) to the pool."""
+        ident = threading.get_ident() if ident is None else ident
+        with self._checked_out_lock:
+            conn = self._checked_out.pop(ident, None)
+        if conn is None:
+            return
+        if ident == threading.get_ident():
+            try:
+                self._local.conn = None
+            except Exception:
+                pass
+        try:
+            conn.raw.rollback()
+        except Exception:
+            pass
+        try:
+            if self._pool is not None:
+                self._pool.putconn(conn.raw)
+            else:
+                conn.raw.close()
+        except Exception:
+            try:
+                conn.raw.close()
+            except Exception:
+                pass
+
+    # Public alias used by tictactoe-style callers that manage their own
+    # transaction boundaries outside `self.lock`.
+    def release_conn(self):
+        self._release_local_conn()
+
+    def _rollback_and_release_local(self):
+        conn = self._local_conn_if_any()
+        if conn is None:
+            return
+        try:
+            conn.raw.rollback()
+        except Exception:
+            pass
+        self._release_local_conn()
 
     def _connect(self):
         try:
             pool = self._ensure_pool()
-            conn = pool.getconn()
+            conn = self._borrow_conn(pool)
             try:
                 conn.cursor().execute("SELECT 1")
                 conn.commit()
             finally:
                 pool.putconn(conn)
+            self._last_conn_check = _time.time()
             print("✅ PostgreSQL database connected successfully.")
             return True
         except Exception as e:
@@ -202,69 +363,96 @@ class Database:
             except Exception:
                 pass
             self._pool = None
-            self._local = threading.local()
+            with self._checked_out_lock:
+                self._checked_out.clear()
+            self._last_conn_check = 0.0
             print(f"❌ PostgreSQL connection failed: {e}")
             return False
 
     def _check_conn(self):
+        # Fast path: pool exists and was verified moments ago. Real query
+        # errors still surface inside each method's own try/except.
+        if self._pool is not None and \
+                (_time.time() - self._last_conn_check) < self._CONN_CHECK_INTERVAL:
+            return True
         with self.lock:
+            if self._pool is not None and \
+                    (_time.time() - self._last_conn_check) < self._CONN_CHECK_INTERVAL:
+                return True
             if self._pool is None:
-                if not self._connect():
-                    return False
+                return self._connect()
             try:
-                conn = self._pool.getconn()
+                self._prune_dead_connections()
+                conn = self._borrow_conn(self._pool, timeout=5.0)
                 try:
                     conn.cursor().execute("SELECT 1")
                     conn.rollback()
-                    return True
                 finally:
                     self._pool.putconn(conn)
+                self._last_conn_check = _time.time()
+                return True
             except Exception:
                 try:
                     self._pool.closeall()
                 except Exception:
                     pass
                 self._pool = None
-                self._local = threading.local()
+                with self._checked_out_lock:
+                    self._checked_out.clear()
+                self._last_conn_check = 0.0
                 return self._connect()
 
     @property
     def conn(self):
-        """Per-thread checked-out connection (non-autocommit; explicit
-        commit()/rollback() calls in every public method keep each statement
-        atomic). Tictactoe's begin_atomic() pattern is still fully supported.
+        """This thread's checked-out connection for the current operation
+        (non-autocommit; explicit commit()/rollback() calls in every public
+        method keep each statement atomic). Returned to the pool when the
+        outermost `with self.lock:` block exits — see `_OperationLock`.
+        Tictactoe's begin_atomic() pattern is still fully supported (it
+        borrows outside the lock and is pruned when its thread exits).
         """
         pool = self._ensure_pool()
-        conn = getattr(self._local, 'conn', None)
-        if conn is None or conn.raw is None:
-            conn = _Conn(pool.getconn())
-            conn.raw.autocommit = False
-            self._local.conn = conn
+        ident = threading.get_ident()
+        with self._checked_out_lock:
+            conn = self._checked_out.get(ident)
+        if conn is not None and conn.raw is not None and not getattr(conn.raw, "closed", 0):
+            return conn
+        self._prune_dead_connections()
+        raw = self._borrow_conn(pool)
+        raw.autocommit = False
+        conn = _Conn(raw)
+        with self._checked_out_lock:
+            # Another thread may have borrowed for this ident in the meantime
+            # only if the ident was reused; prefer the existing checkout.
+            existing = self._checked_out.get(ident)
+            if existing is not None:
+                try:
+                    pool.putconn(raw)
+                except Exception:
+                    pass
+                return existing
+            self._checked_out[ident] = conn
+        self._local.conn = conn
         return conn
 
     def close(self):
         """Return this thread's checked-out connection to the pool."""
-        conn = getattr(self._local, 'conn', None)
-        if conn is not None:
-            try:
-                conn.raw.rollback()
-            except Exception:
-                pass
-            try:
-                self._pool.putconn(conn.raw)
-            except Exception:
-                try:
-                    conn.raw.close()
-                except Exception:
-                    pass
-            self._local.conn = None
+        self._release_local_conn()
 
     def close_all(self):
         """Release every pooled connection (called at shutdown)."""
-        self.close()
+        self._release_local_conn()
+        with self._checked_out_lock:
+            remaining = list(self._checked_out.values())
+            self._checked_out.clear()
+        for conn in remaining:
+            try:
+                conn.raw.close()
+            except Exception:
+                pass
         pool = self._pool
         self._pool = None
-        self._local = threading.local()
+        self._last_conn_check = 0.0
         if pool is not None:
             try:
                 pool.closeall()
