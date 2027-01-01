@@ -230,6 +230,7 @@ class BotManager:
 
                     pending = db.get_all_pending_captchas()
                     now = datetime.utcnow()
+                    _group_data_cache = {}   # get_group once per chat per sweep
 
                     for pc in pending:
                         try:
@@ -241,7 +242,9 @@ class BotManager:
                                 continue
                             elapsed = (now - join_time).total_seconds()
 
-                            group_data   = db.get_group(chat_id)
+                            if chat_id not in _group_data_cache:
+                                _group_data_cache[chat_id] = db.get_group(chat_id) or {}
+                            group_data   = _group_data_cache[chat_id]
                             kick_enabled = group_data.get('captcha_kick', 0)
                             kick_time    = group_data.get('captcha_kick_time', '')
                             mute_time    = group_data.get('captcha_mute_time', '')

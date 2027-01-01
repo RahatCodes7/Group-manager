@@ -65,6 +65,24 @@ class _Cache:
 
 _handled_events = _Cache(ttl=30)
 
+# Admin-status cache for the per-message path in all_messages(): a live
+# get_chat_member call per chat message is a Telegram API call (and a 429
+# risk) on every message. Command handlers keep using fresh lookups.
+_admin_status_cache = _Cache(ttl=120)
+
+# Groups already ensured recently (all_messages runs per message; ensure_group
+# is an INSERT+UPDATE). Bounded by count and TTL like the other hot-path maps.
+_recently_ensured_groups = BoundDict(max_keys=20000, ttl=3600)
+
+
+def _ensure_group_cached(chat_id, name=None):
+    """ensure_group at most once per group per TTL window (per process)."""
+    key = str(chat_id)
+    if key in _recently_ensured_groups:
+        return
+    db.ensure_group(chat_id, name=name)
+    _recently_ensured_groups[key] = True
+
 
 # ─────────────────────────────────────────────────────────────
 # DURATION PARSING & SPAM DETECTION HELPERS
@@ -152,12 +170,27 @@ def detect_promotional_spam(text):
 # HELPERS
 # ─────────────────────────────────────────────────────────────
 
-def is_admin(bot, chat_id, user_id):
+def is_admin(bot, chat_id, user_id, use_cache=False):
+    """True if user is a group admin/creator.
+
+    `use_cache=True` (per-message moderation path only) serves a 2-minute
+    cached answer on success; failures are never cached, and command
+    handlers use the default fresh lookup so promotions/demotions and
+    permission gates are never based on stale status.
+    """
+    key = (chat_id, user_id)
+    if use_cache:
+        cached = _admin_status_cache.get(key)
+        if cached is not None:
+            return cached
     try:
         member = bot.get_chat_member(chat_id, user_id)
-        return member.status in ['administrator', 'creator']
+        result = member.status in ['administrator', 'creator']
     except Exception:
         return False
+    if use_cache:
+        _admin_status_cache.set(key, result, ttl=120)
+    return result
 
 
 def can_manage_admins(bot, chat_id, user_id):
@@ -3846,7 +3879,7 @@ def register_handlers(bot):
             logger.error(f"Tracking error: {e}")
 
         # Track Group in DB
-        db.ensure_group(message.chat.id, name=message.chat.title)
+        _ensure_group_cached(message.chat.id, message.chat.title)
         db.add_message_count(message.chat.id)
         
         # Track User in DB (Captures Profile + Msg Count + Location)
@@ -3875,7 +3908,7 @@ def register_handlers(bot):
         if not group:
             group = {"antispam": False, "bad_words": [], "filters": {}}
 
-        user_is_admin = is_admin(bot, message.chat.id, message.from_user.id)
+        user_is_admin = is_admin(bot, message.chat.id, message.from_user.id, use_cache=True)
         user_is_owner = is_owner(message.from_user.username, message.from_user.id)
 
         # ── ⚡ Rate-limit anti-spam (applies to ALL message types if enabled) ──
