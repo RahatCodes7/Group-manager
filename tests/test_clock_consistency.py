@@ -11,7 +11,6 @@
   use chat_activity.get_today() (configured timezone).
 """
 import os
-import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone

@@ -74,6 +74,20 @@ class GameFlowTests(unittest.TestCase):
         self.assertTrue(tictactoe.create_game_from_lobby(gid))
         return gid
 
+    def test_init_db_recreates_tables_after_drop(self):
+        # tictactoe.init_db() delegates to the single Database schema
+        # definition (database._create_ttt_tables); dropping the tables
+        # and re-initializing must restore a working game flow.
+        from database import db
+        with db.lock:
+            c = db.conn.cursor()
+            for table in ("ttt_lobbies", "ttt_games", "ttt_scores"):
+                c.execute(f"DROP TABLE IF EXISTS {table}")
+            db.conn.commit()
+        tictactoe.init_db()
+        gid = self._started_game()
+        self.assertTrue(tictactoe.get_game(gid))
+
     def test_lobby_join_rules(self):
         gid = tictactoe.create_lobby(CHAT, P1, "One")
         self.assertTrue(gid)

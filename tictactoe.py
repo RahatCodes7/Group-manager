@@ -104,30 +104,13 @@ def is_draw(board):
 # ── DATABASE METHODS ──
 
 def init_db():
+    """Create tic-tac-toe tables via the Database layer.
+
+    The DDL lives in database.py (_create_ttt_tables) so startup
+    migration and this entry point can never drift apart.
+    """
     try:
-        c = db.conn.cursor()
-        c.execute("""CREATE TABLE IF NOT EXISTS ttt_lobbies (
-            game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
-            player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
-            player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
-            current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'WAITING_FOR_PLAYER',
-            created_at TEXT, updated_at TEXT, expires_at TEXT)""")
-        c.execute("""CREATE INDEX IF NOT EXISTS idx_ttt_lobby_chat ON ttt_lobbies(chat_id, status)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS ttt_games (
-            game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
-            player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
-            player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
-            current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'ACTIVE',
-            winner TEXT, created_at TEXT, updated_at TEXT)""")
-        c.execute("""CREATE INDEX IF NOT EXISTS idx_ttt_game_chat ON ttt_games(chat_id, status)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS ttt_scores (
-            chat_id TEXT NOT NULL, user_id TEXT NOT NULL,
-            games_played INTEGER DEFAULT 0, wins INTEGER DEFAULT 0,
-            losses INTEGER DEFAULT 0, draws INTEGER DEFAULT 0,
-            total_points INTEGER DEFAULT 0, consecutive_wins INTEGER DEFAULT 0,
-            PRIMARY KEY (chat_id, user_id))""")
-        c.execute("""CREATE INDEX IF NOT EXISTS idx_ttt_score_chat ON ttt_scores(chat_id, total_points DESC)""")
-        db.conn.commit()
+        db.init_ttt_tables()
     except Exception as e:
         logger.error(f"TTT DB init error: {e}")
 

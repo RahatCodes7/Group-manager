@@ -8,6 +8,7 @@ from tictactoe import (get_game, get_active_game, create_lobby, join_lobby,
     build_lobby_markup, build_board_markup, build_game_over_markup,
     format_lobby_message, format_game_message, format_game_over_message)
 from chat_activity import register_chat_handlers, track_group_message, get_today
+from duration import parse_duration, format_seconds  # noqa: F401  (re-exported; used + shared)
 from message_log import register_message_log
 from filter_media import serialize_filter, send_filter
 from user_errors import friendly_error
@@ -39,31 +40,12 @@ _SPAM_WINDOW = 3.0  # seconds
 _keyword_alert_cooldown = BoundDict(max_keys=20000, ttl=600)
 
 # --- Performance Caches ---
-class _Cache:
-    """Thread-safe TTL cache for tracking handled events"""
-    def __init__(self, ttl=30):
-        self._store = {}
-        self._lock = threading.Lock()
-        self._ttl = ttl
-
-    def get(self, key):
-        with self._lock:
-            entry = self._store.get(key)
-            if entry and entry[1] > _time.time():
-                return entry[0]
-            self._store.pop(key, None)
-            return None
-
-    def set(self, key, value, ttl=None):
-        with self._lock:
-            self._store[key] = (value, _time.time() + (ttl or self._ttl))
-
-_handled_events = _Cache(ttl=30)
+_handled_events = BoundDict(max_keys=10000, ttl=30)
 
 # Admin-status cache for the per-message path in all_messages(): a live
 # get_chat_member call per chat message is a Telegram API call (and a 429
 # risk) on every message. Command handlers keep using fresh lookups.
-_admin_status_cache = _Cache(ttl=120)
+_admin_status_cache = BoundDict(max_keys=10000, ttl=120)
 
 # Groups already ensured recently (all_messages runs per message; ensure_group
 # is an INSERT+UPDATE). Bounded by count and TTL like the other hot-path maps.
@@ -83,37 +65,6 @@ def _ensure_group_cached(chat_id, name=None):
 # DURATION PARSING & SPAM DETECTION HELPERS
 # ─────────────────────────────────────────────────────────────
 
-def parse_duration(duration_str):
-    """
-    Parse duration string to seconds.
-    Formats: 1m (minute), 1h (hour), 1d (day), 1w (week), 1mn (month), 1y (year)
-    Returns: (seconds, display_str) or (None, error_msg)
-    """
-    duration_str = str(duration_str).strip().lower()
-    import re
-    match = re.match(r'^(\d+)([mhdwny]n?)$', duration_str)
-    if not match:
-        return None, "Invalid format. Use: 1m, 1h, 1d, 1w, 1mn, 1y"
-
-    value = int(match.group(1))
-    unit = match.group(2)
-
-    conversions = {
-        'm': (60, 'minute'),
-        'h': (3600, 'hour'),
-        'd': (86400, 'day'),
-        'w': (604800, 'week'),
-        'mn': (2592000, 'month'),
-        'y': (31536000, 'year')
-    }
-
-    if unit not in conversions:
-        return None, f"Unknown unit: {unit}. Use m/h/d/w/mn/y"
-
-    seconds, display = conversions[unit]
-    total_seconds = value * seconds
-    display_str = f"{value}{unit}"
-    return total_seconds, display_str
 
 def detect_promotional_spam(text):
     """
@@ -184,7 +135,7 @@ def is_admin(bot, chat_id, user_id, use_cache=False):
     except Exception:
         return False
     if use_cache:
-        _admin_status_cache.set(key, result, ttl=120)
+        _admin_status_cache[key] = result
     return result
 
 
@@ -384,10 +335,7 @@ def _fmt_warn_time(seconds):
         return "disabled"
     if seconds <= 0:
         return "disabled"
-    for unit, sec in [('y', 31536000), ('mn', 2592000), ('w', 604800), ('d', 86400), ('h', 3600), ('m', 60)]:
-        if seconds % sec == 0 and seconds >= sec:
-            return f"{seconds // sec}{unit}"
-    return f"{seconds}s"
+    return format_seconds(seconds)
 
 
 def _warn_punishment(bot, message, chat_id, t_id, name, mode, reason, limit):
@@ -912,89 +860,105 @@ _FULL_HELP_TEXT = ("<b>🛠️ Bot Commands List</b>\n\n"
                 "/tban @baduser 3d violation\n"
                 "/warn → reply to user message")
 
+
+def _generate_captcha(mode, captcha_text):
+    """
+    Generate a CAPTCHA challenge.
+    Returns: (caption_text, correct_answer, markup, image_bytes_or_None)
+    """
+    if mode == 'button':
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton(
+            f"🔘 {captcha_text}",
+            callback_data="captcha_verify:button"
+        ))
+        return (
+            "🔐 <b>Human Verification</b>\n\nPlease click the button below to prove you're not a bot.",
+            "button",
+            markup,
+            None
+        )
+
+    elif mode == 'math':
+        a, b = random.randint(1, 20), random.randint(1, 20)
+        op = random.choice(['+', '-'])
+        correct = a + b if op == '+' else a - b
+        wrong_answers = set()
+        while len(wrong_answers) < 3:
+            w = correct + random.choice([-3,-2,-1,1,2,3])
+            if w != correct:
+                wrong_answers.add(w)
+        options = list(wrong_answers) + [correct]
+        random.shuffle(options)
+        markup = InlineKeyboardMarkup()
+        row = [InlineKeyboardButton(str(opt), callback_data=f"captcha_verify:math:{opt}") for opt in options]
+        markup.row(*row)
+        return (
+            f"🧠 <b>Math CAPTCHA</b>\n\nWhat is <b>{a} {op} {b}</b>?",
+            str(correct),
+            markup,
+            None
+        )
+
+    elif mode in ('text', 'text2'):
+        try:
+            from captcha.image import ImageCaptcha
+            chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+            length = 5 if mode == 'text' else 6
+            answer = ''.join(random.choices(chars, k=length))
+            img_captcha = ImageCaptcha(width=200, height=80)
+            data = img_captcha.generate(answer)
+            img_bytes = data.getvalue()
+            # 4 buttons: 1 correct + 3 wrong
+            wrong_set = set()
+            while len(wrong_set) < 3:
+                w = ''.join(random.choices(chars, k=length))
+                if w != answer:
+                    wrong_set.add(w)
+            options = list(wrong_set) + [answer]
+            random.shuffle(options)
+            markup = InlineKeyboardMarkup()
+            markup.row(*[InlineKeyboardButton(opt, callback_data=f"captcha_verify:text:{opt}") for opt in options[:2]])
+            markup.row(*[InlineKeyboardButton(opt, callback_data=f"captcha_verify:text:{opt}") for opt in options[2:]])
+            return (
+                "🔡 <b>Text CAPTCHA</b>\n\nLook at the image and choose the correct text below.",
+                answer,
+                markup,
+                img_bytes
+            )
+        except ImportError:
+            # Fallback to math if captcha lib not installed
+            return _generate_captcha('math', captcha_text)
+    # Fallback
+    return _generate_captcha('button', captcha_text)
+
+
+def _moderation_reason(message, default="Banned by admin"):
+    """Best-effort reason: the text after `/cmd [user]` minus the target token.
+
+    `/ban 12345 spam links` -> "spam links"; `/ban 12345` -> default.
+    """
+    text = (getattr(message, 'text', '') or '').strip()
+    if not text:
+        return default
+    parts = text.split()
+    rest = [p for p in parts[1:] if not p.lstrip('@').isdigit() and not p.startswith('@')]
+    reason = " ".join(rest).strip()
+    return reason[:200] if reason else default
+
+
 def register_handlers(bot):
 
     # ── MESSAGE LOG: observe every incoming message for the dashboard Messages viewer ──
     register_message_log(bot)
 
     # ── CAPTCHA GENERATION HELPERS ──
-    def _generate_captcha(mode, captcha_text):
-        """
-        Generate a CAPTCHA challenge.
-        Returns: (caption_text, correct_answer, markup, image_bytes_or_None)
-        """
-        if mode == 'button':
-            markup = InlineKeyboardMarkup()
-            markup.add(InlineKeyboardButton(
-                f"🔘 {captcha_text}",
-                callback_data="captcha_verify:button"
-            ))
-            return (
-                "🔐 <b>Human Verification</b>\n\nPlease click the button below to prove you're not a bot.",
-                "button",
-                markup,
-                None
-            )
-
-        elif mode == 'math':
-            a, b = random.randint(1, 20), random.randint(1, 20)
-            op = random.choice(['+', '-'])
-            correct = a + b if op == '+' else a - b
-            wrong_answers = set()
-            while len(wrong_answers) < 3:
-                w = correct + random.choice([-3,-2,-1,1,2,3])
-                if w != correct:
-                    wrong_answers.add(w)
-            options = list(wrong_answers) + [correct]
-            random.shuffle(options)
-            markup = InlineKeyboardMarkup()
-            row = [InlineKeyboardButton(str(opt), callback_data=f"captcha_verify:math:{opt}") for opt in options]
-            markup.row(*row)
-            return (
-                f"🧠 <b>Math CAPTCHA</b>\n\nWhat is <b>{a} {op} {b}</b>?",
-                str(correct),
-                markup,
-                None
-            )
-
-        elif mode in ('text', 'text2'):
-            try:
-                from captcha.image import ImageCaptcha
-                chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-                length = 5 if mode == 'text' else 6
-                answer = ''.join(random.choices(chars, k=length))
-                img_captcha = ImageCaptcha(width=200, height=80)
-                data = img_captcha.generate(answer)
-                img_bytes = data.getvalue()
-                # 4 buttons: 1 correct + 3 wrong
-                wrong_set = set()
-                while len(wrong_set) < 3:
-                    w = ''.join(random.choices(chars, k=length))
-                    if w != answer:
-                        wrong_set.add(w)
-                options = list(wrong_set) + [answer]
-                random.shuffle(options)
-                markup = InlineKeyboardMarkup()
-                markup.row(*[InlineKeyboardButton(opt, callback_data=f"captcha_verify:text:{opt}") for opt in options[:2]])
-                markup.row(*[InlineKeyboardButton(opt, callback_data=f"captcha_verify:text:{opt}") for opt in options[2:]])
-                return (
-                    "🔡 <b>Text CAPTCHA</b>\n\nLook at the image and choose the correct text below.",
-                    answer,
-                    markup,
-                    img_bytes
-                )
-            except ImportError:
-                # Fallback to math if captcha lib not installed
-                return _generate_captcha('math', captcha_text)
-        # Fallback
-        return _generate_captcha('button', captcha_text)
-
     def _handle_join(chat_id, member, chat):
         # ── DEDUPLICATION CHECK ──
         event_key = f"join:{chat_id}:{member.id}"
         if _handled_events.get(event_key):
             return
-        _handled_events.set(event_key, True, ttl=15)
+        _handled_events[event_key] = True
 
         try:
             bot_id  = bot.get_me().id
@@ -1234,7 +1198,7 @@ def register_handlers(bot):
         event_key = f"leave:{chat_id}:{member.id}"
         if _handled_events.get(event_key):
             return
-        _handled_events.set(event_key, True, ttl=15)
+        _handled_events[event_key] = True
 
         try:
             bot_id  = bot.get_me().id
@@ -1587,19 +1551,6 @@ def register_handlers(bot):
             bot.reply_to(message, f"❌ Couldn't fetch admin list: {friendly_error(e)}")
 
     # ── /ban ──
-    def _moderation_reason(message, default="Banned by admin"):
-        """Best-effort reason: the text after `/cmd [user]` minus the target token.
-
-        `/ban 12345 spam links` -> "spam links"; `/ban 12345` -> default.
-        """
-        text = (getattr(message, 'text', '') or '').strip()
-        if not text:
-            return default
-        parts = text.split()
-        rest = [p for p in parts[1:] if not p.lstrip('@').isdigit() and not p.startswith('@')]
-        reason = " ".join(rest).strip()
-        return reason[:200] if reason else default
-
     @bot.message_handler(commands=['ban'])
     def cmd_ban(message):
         if message.chat.type not in ['group', 'supergroup']:

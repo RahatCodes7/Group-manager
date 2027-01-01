@@ -5,6 +5,7 @@
 whose keys were only removed when the same key was touched again — so every
 user who ever spoke stayed allocated for the process lifetime.
 """
+import threading
 import time
 import unittest
 
@@ -36,6 +37,43 @@ class BoundDictTests(unittest.TestCase):
         d["b"] = 2
         d.clear()
         self.assertEqual(len(d), 0)
+
+    def test_ttl_expiry_on_read_without_sweep(self):
+        # sweep_interval huge -> no write-triggered sweep can run;
+        # reads themselves must expire the key after its TTL.
+        d = BoundDict(max_keys=100, ttl=0.15, sweep_interval=3600)
+        d["k"] = "v"
+        self.assertEqual(d.get("k"), "v")
+        time.sleep(0.2)
+        self.assertIsNone(d.get("k"))
+        self.assertNotIn("k", d)
+        with self.assertRaises(KeyError):
+            d["k"]
+
+    def test_concurrent_access_is_safe(self):
+        # Handlers run in telebot's thread pool; concurrent
+        # write/read/contains with sweep_interval=0 (sweep on every
+        # write) must not raise or exceed the key cap.
+        d = BoundDict(max_keys=500, ttl=60, sweep_interval=0)
+        errors = []
+
+        def worker(n):
+            try:
+                for i in range(300):
+                    key = (n, i % 97)
+                    d[key] = i
+                    d.get(key)
+                    _ = key in d
+            except Exception as e:  # pragma: no cover - failure path
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(d), 500)
 
 
 class BoundedDequeMapTests(unittest.TestCase):

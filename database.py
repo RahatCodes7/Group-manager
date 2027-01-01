@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 logger = logging.getLogger(__name__)
 
 from env_parse import env_int
+from memory_guard import BoundDict
 
 # Load .env so DATABASE_URL is picked up even when running the bot standalone
 try:
@@ -105,42 +106,50 @@ class _Conn:
 
 # ------------------------------------------------------------------
 # In-memory TTL caches (hot reads only — NOT a database)
-# ------------------------------------------------------------------
-class _Cache:
-    """Thread-safe TTL cache for hot data (groups, config)."""
-
-    def __init__(self, ttl=30):
-        self._store = {}
-        self._lock = threading.Lock()
-        self._ttl = ttl
-
-    def get(self, key):
-        with self._lock:
-            entry = self._store.get(key)
-            if entry and entry[1] > _time.time():
-                return entry[0]
-            self._store.pop(key, None)
-            return None
-
-    def set(self, key, value, ttl=None):
-        with self._lock:
-            self._store[key] = (value, _time.time() + (ttl or self._ttl))
-
-    def invalidate(self, key):
-        with self._lock:
-            self._store.pop(key, None)
-
-    def clear(self):
-        with self._lock:
-            self._store.clear()
-
+# BoundDict (memory_guard) provides TTL expiry, a hard key cap and
+# locking; it replaced the former module-local cache classes (there
+# was a second copy in bot_handlers.py).
+_group_cache = BoundDict(max_keys=10000, ttl=15)
+_config_cache = BoundDict(max_keys=10000, ttl=60)
 
 # Unique identity for THIS process run. Sync jobs record it as owner_id so one
 # instance never reaps another instance's live job at startup.
 PROCESS_INSTANCE_ID = f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
 
-_group_cache = _Cache(ttl=15)
-_config_cache = _Cache(ttl=60)
+
+# ── Tic-tac-toe schema (single source of truth) ───────────────────
+# Used by _migrate_schema() at startup and by tictactoe.init_db()
+# (via Database.init_ttt_tables); the SQL used to be copy-pasted in
+# both database.py and tictactoe.py.
+_TTT_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS ttt_lobbies (
+        game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
+        player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
+        player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
+        current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'WAITING_FOR_PLAYER',
+        created_at TEXT, updated_at TEXT, expires_at TEXT)""",
+    "CREATE INDEX IF NOT EXISTS idx_ttt_lobby_chat ON ttt_lobbies(chat_id, status)",
+    """CREATE TABLE IF NOT EXISTS ttt_games (
+        game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
+        player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
+        player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
+        current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'ACTIVE',
+        winner TEXT, created_at TEXT, updated_at TEXT)""",
+    "CREATE INDEX IF NOT EXISTS idx_ttt_game_chat ON ttt_games(chat_id, status)",
+    """CREATE TABLE IF NOT EXISTS ttt_scores (
+        chat_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        games_played INTEGER DEFAULT 0, wins INTEGER DEFAULT 0,
+        losses INTEGER DEFAULT 0, draws INTEGER DEFAULT 0,
+        total_points INTEGER DEFAULT 0, consecutive_wins INTEGER DEFAULT 0,
+        PRIMARY KEY (chat_id, user_id))""",
+    "CREATE INDEX IF NOT EXISTS idx_ttt_score_chat ON ttt_scores(chat_id, total_points DESC)",
+]
+
+
+def _create_ttt_tables(c):
+    """Execute the tic-tac-toe DDL on cursor `c` (caller commits)."""
+    for stmt in _TTT_SCHEMA:
+        c.execute(stmt)
 
 
 class _OperationLock:
@@ -266,6 +275,21 @@ class Database:
                 logger.error(f"❌ Database migration failed: {e}", exc_info=True)
             self._initialized = True
             return True
+
+    def init_ttt_tables(self):
+        """Create the tic-tac-toe tables if missing (idempotent).
+
+        Entry point for tictactoe.init_db() at startup; schema
+        migration itself uses _create_ttt_tables() directly. Raises
+        RuntimeError when the pool is unavailable so the caller can
+        log the failure.
+        """
+        if not self._ensure_initialized():
+            raise RuntimeError("database pool unavailable")
+        with self.lock:
+            c = self.conn.cursor()
+            _create_ttt_tables(c)
+            self.conn.commit()
 
     # ----------------------------------------------------------
     # Pool lifecycle
@@ -859,28 +883,7 @@ class Database:
         """)
         c.execute("CREATE INDEX IF NOT EXISTS idx_user_stats_user_id ON user_stats(user_id)")
 
-        # ── TIC TAC TOE ──
-        c.execute("""CREATE TABLE IF NOT EXISTS ttt_lobbies (
-            game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
-            player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
-            player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
-            current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'WAITING_FOR_PLAYER',
-            created_at TEXT, updated_at TEXT, expires_at TEXT)""")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_ttt_lobby_chat ON ttt_lobbies(chat_id, status)")
-        c.execute("""CREATE TABLE IF NOT EXISTS ttt_games (
-            game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
-            player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
-            player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
-            current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'ACTIVE',
-            winner TEXT, created_at TEXT, updated_at TEXT)""")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_ttt_game_chat ON ttt_games(chat_id, status)")
-        c.execute("""CREATE TABLE IF NOT EXISTS ttt_scores (
-            chat_id TEXT NOT NULL, user_id TEXT NOT NULL,
-            games_played INTEGER DEFAULT 0, wins INTEGER DEFAULT 0,
-            losses INTEGER DEFAULT 0, draws INTEGER DEFAULT 0,
-            total_points INTEGER DEFAULT 0, consecutive_wins INTEGER DEFAULT 0,
-            PRIMARY KEY (chat_id, user_id))""")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_ttt_score_chat ON ttt_scores(chat_id, total_points DESC)")
+        _create_ttt_tables(c)
 
         # ── WARNING SYSTEM ──
         c.execute("""
@@ -954,7 +957,7 @@ class Database:
                     if env_running and env_running.lower() in ("1", "true", "yes") and not conf.get("is_running"): conf["is_running"] = True
                     if env_support and not conf.get("support_channel", "").strip(): conf["support_channel"] = env_support.replace("@", "")
 
-                    _config_cache.set("config", conf)
+                    _config_cache["config"] = conf
                     return conf
                 except Exception as e:
                     logger.error(f"Error in get_config: {e}", exc_info=True)
@@ -971,7 +974,7 @@ class Database:
                     (key, json.dumps(value))
                 )
                 self.conn.commit()
-                _config_cache.invalidate("config")
+                _config_cache.pop("config", None)
             except Exception as e:
                 logger.error(f"Error in update_config: {e}", exc_info=True)
 
@@ -1021,7 +1024,7 @@ class Database:
                     c.execute("SELECT word FROM bad_words WHERE chat_id=%s", (str_id,))
                     group["bad_words"] = [r['word'] for r in c.fetchall()]
 
-                    _group_cache.set(f"group:{str_id}", group)
+                    _group_cache[f"group:{str_id}"] = group
                     return group
                 except Exception as e:
                     logger.error(f"Error in get_group: {e}", exc_info=True)
@@ -1076,7 +1079,7 @@ class Database:
                             else:
                                 raise
                 self.conn.commit()
-                _group_cache.invalidate(f"group:{str_id}")
+                _group_cache.pop(f"group:{str_id}", None)
             except Exception as e:
                 logger.error(f"Error in update_group_setting: {e}", exc_info=True)
 
@@ -2289,7 +2292,7 @@ class Database:
             "tracked_users": config.get("tracked_users", []),
             "tracked_groups": config.get("tracked_groups", [])
         }
-        _config_cache.set("tracking_config", tracking)
+        _config_cache["tracking_config"] = tracking
         return tracking
         
     def add_tracked_user(self, user_id):
@@ -2297,32 +2300,32 @@ class Database:
         if str(user_id) not in tracking["tracked_users"]:
             tracking["tracked_users"].append(str(user_id))
             self.update_config("tracked_users", tracking["tracked_users"])
-            _config_cache.invalidate("tracking_config")
+            _config_cache.pop("tracking_config", None)
             
     def remove_tracked_user(self, user_id):
         tracking = self.get_tracking_config()
         if str(user_id) in tracking["tracked_users"]:
             tracking["tracked_users"].remove(str(user_id))
             self.update_config("tracked_users", tracking["tracked_users"])
-            _config_cache.invalidate("tracking_config")
+            _config_cache.pop("tracking_config", None)
             
     def add_tracked_group(self, group_id):
         tracking = self.get_tracking_config()
         if str(group_id) not in tracking["tracked_groups"]:
             tracking["tracked_groups"].append(str(group_id))
             self.update_config("tracked_groups", tracking["tracked_groups"])
-            _config_cache.invalidate("tracking_config")
+            _config_cache.pop("tracking_config", None)
             
     def remove_tracked_group(self, group_id):
         tracking = self.get_tracking_config()
         if str(group_id) in tracking["tracked_groups"]:
             tracking["tracked_groups"].remove(str(group_id))
             self.update_config("tracked_groups", tracking["tracked_groups"])
-            _config_cache.invalidate("tracking_config")
+            _config_cache.pop("tracking_config", None)
             
     def set_tracking_destination(self, dest_id):
         self.update_config("tracking_destination_group", str(dest_id))
-        _config_cache.invalidate("tracking_config")
+        _config_cache.pop("tracking_config", None)
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # USER STATS SYSTEM
@@ -2761,7 +2764,7 @@ class Database:
                      bot_is_admin if bot_is_admin is not None else None)
                 )
                 self.conn.commit()
-                _group_cache.invalidate(f"group:{str_id}")
+                _group_cache.pop(f"group:{str_id}", None)
             except Exception as e:
                 try:
                     self.conn.rollback()
@@ -2782,7 +2785,7 @@ class Database:
                     (1 if is_admin else 0, str_id)
                 )
                 self.conn.commit()
-                _group_cache.invalidate(f"group:{str_id}")
+                _group_cache.pop(f"group:{str_id}", None)
             except Exception as e:
                 try:
                     self.conn.rollback()

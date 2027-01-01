@@ -1,7 +1,7 @@
 """Dashboard menu catalog consistency (behavioral).
 
 The /start dashboard advertises commands from a hand-written catalog merged
-with a source scan. Guarantees under test (against the REAL handler registry
+with the live handler registry. Guarantees under test (against the REAL handler registry
 captured via FakeBot, not source patterns):
 
 - every cataloged command is actually registered (no phantom commands);
@@ -65,14 +65,14 @@ class DashboardMenuConsistencyTests(unittest.TestCase):
             self.assertTrue(c.get("desc"), f"/{c['name']} missing description")
             self.assertTrue(c.get("usage"), f"/{c['name']} missing usage")
 
-    def test_source_scan_finds_registered_commands(self):
-        scanned = set(dashboard_menu._source_commands())
-        self.assertTrue(scanned, "source scan returned nothing (wrong cwd?)")
-        self.assertEqual(len(scanned), len(dashboard_menu._source_commands()),
-                         "source scan results are not de-duplicated")
+    def test_registry_discovery_finds_registered_commands(self):
+        scanned = set(dashboard_menu._registered_commands())
+        self.assertTrue(scanned, "registry discovery returned nothing")
+        self.assertEqual(len(scanned), len(dashboard_menu._registered_commands()),
+                         "registry discovery results are not de-duplicated")
         missing = self.registered - _canonical(scanned)
         self.assertEqual(missing, set(),
-                         f"registered but not found by menu source scan: {sorted(missing)}")
+                         f"registered but not found by menu registry discovery: {sorted(missing)}")
 
     def test_categories_cover_all_commands(self):
         by_cat = dashboard_menu._commands_by_category()

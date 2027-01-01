@@ -2,6 +2,7 @@ import threading
 import telebot
 from telebot import apihelper
 from database import db
+from duration import parse_duration_secs
 import logging
 import time
 import os
@@ -199,21 +200,9 @@ class BotManager:
                 # ── CAPTCHA: check pending captchas for kick/mute timeouts ──
                 try:
                     from datetime import datetime, timezone
-                    import re as _re
-
-                    def _parse_duration_secs(val):
-                        """Parse duration string like '5m', '2h', '1d' to seconds."""
-                        if not val:
-                            return None
-                        m = _re.match(r'^(\d+)([mhdwny]n?)$', str(val).strip().lower())
-                        if not m:
-                            return None
-                        v, u = int(m.group(1)), m.group(2)
-                        conv = {'m': 60, 'h': 3600, 'd': 86400, 'w': 604800, 'mn': 2592000, 'y': 31536000}
-                        return v * conv.get(u, 0)
 
                     def _parse_join_time(val):
-                        """Parse join_time from the DB (SQLite or PostgreSQL) into a naive UTC datetime.
+                        """Parse join_time from the DB (SQLite or PostgreSQL) into an aware UTC datetime.
 
                         SQLite stores 'YYYY-MM-DD HH:MM:SS'; PostgreSQL stores timestamps
                         with fractional seconds and/or a timezone suffix, which strptime
@@ -260,8 +249,8 @@ class BotManager:
                             kick_time    = group_data.get('captcha_kick_time', '')
                             mute_time    = group_data.get('captcha_mute_time', '')
 
-                            kick_secs = _parse_duration_secs(kick_time)
-                            mute_secs = _parse_duration_secs(mute_time)
+                            kick_secs = parse_duration_secs(kick_time)
+                            mute_secs = parse_duration_secs(mute_time)
 
                             # Priority: kick > mute auto-unmute
                             if kick_enabled and kick_secs and elapsed >= kick_secs:
