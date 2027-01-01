@@ -176,9 +176,9 @@ def parse_telegram_link(link: str):
 # APP SETUP
 # ─────────────────────────────────────────────────────────────
 
-@asynccontextmanager
-async def lifespan(application: FastAPI):
-    import os
+def _startup_sync():
+    """Blocking startup seeding + bot start. Runs via run_blocking() from
+    lifespan so DB/network work never stalls the event loop at boot."""
     env_token = os.environ.get("BOT_TOKEN", "").strip()
 
     if env_token:
@@ -219,8 +219,11 @@ async def lifespan(application: FastAPI):
     except Exception as e:
         print(f"⚠️ Could not mark stale sync jobs: {e}")
 
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    await run_blocking(_startup_sync)
     yield
-    bot_manager.stop_bot()
+    await run_blocking(bot_manager.stop_bot)
 
 
 app = FastAPI(lifespan=lifespan, title="GroupBot Dashboard", version="8.0")
@@ -294,27 +297,30 @@ async def admin_auth_middleware(request: Request, call_next):
 # HEALTH / PING — Required by Render, prevents 405 on health checks
 # ─────────────────────────────────────────────────────────────
 
+def _db_alive_sync():
+    """Blocking DB probe (threadpool only): SELECT 1 on a borrowed conn."""
+    try:
+        if not db._check_conn():
+            return False
+        c = db.conn.execute("SELECT 1")
+        if hasattr(c, "fetchone"):
+            c.fetchone()
+        db.conn.rollback()
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            db.release_conn()
+        except Exception:
+            pass
+
+
 @app.get("/health")
 async def health_check():
     # Touch the database so a keep-alive ping keeps the database (e.g. Neon)
     # awake even when the bot has no message traffic.
-    db_alive = False
-    try:
-        if await run_blocking(db._check_conn):
-            c = db.conn.execute("SELECT 1")
-            if hasattr(c, "fetchone"):
-                c.fetchone()
-            try:
-                db.conn.rollback()
-            except Exception:
-                pass
-            db_alive = True
-    except Exception:
-        try:
-            db.conn.rollback()
-        except Exception:
-            pass
-        db_alive = False
+    db_alive = await run_blocking(_db_alive_sync)
     return {"status": "ok", "database": "connected" if db_alive else "unavailable"}
 
 @app.get("/ping")
@@ -501,7 +507,7 @@ async def dashboard(request: Request, search: Optional[str] = None):
     # Ranking anti-spam live config (DB overrides env)
     try:
         from chat_activity import get_rank_spam_config
-        rank_spam_config = get_rank_spam_config()
+        rank_spam_config = await run_blocking(get_rank_spam_config)
     except Exception:
         rank_spam_config = {"max": 4, "window": 4.0, "cooldown": 600}
 
@@ -810,7 +816,7 @@ async def sync_data():
     failures = []
     for gid in groups:
         try:
-            job_id, msg = group_sync.start_sync_job(str(gid), reason="bulk", bot=bot_manager.bot)
+            job_id, msg = await run_blocking(group_sync.start_sync_job, str(gid), reason="bulk", bot=bot_manager.bot)
             if job_id is None:
                 failures.append(str(gid))
             elif "already exists" in msg:
@@ -1377,7 +1383,7 @@ async def api_messages_export(chat_id: str, format: str = "txt"):
         return JSONResponse({"ok": False, "error": "format must be txt, json or csv"}, status_code=400)
     rows = await run_blocking(db.iter_chat_messages_for_export, chat_id)
     title = rows[-1]["chat_title"] if rows else ""
-    data, media_type, ext = build_export(rows, fmt, chat_title=title, chat_id=str(chat_id))
+    data, media_type, ext = await run_blocking(build_export, rows, fmt, chat_title=title, chat_id=str(chat_id))
     from message_log import safe_filename
     filename = f"{safe_filename(title, chat_id)}_messages.{ext}"
     return Response(
@@ -1399,7 +1405,7 @@ async def api_sync_status():
     number. `members_total` (from the Bot API) is null unless Telegram
     actually provided it (supergroup count).
     """
-    return group_sync.get_sync_dashboard_data()
+    return await run_blocking(group_sync.get_sync_dashboard_data)
 
 
 @app.get("/api/sync_jobs")
@@ -1419,7 +1425,7 @@ async def api_sync_group(chat_id: str = Form("")):
         int(chat_id)
     except ValueError:
         return RedirectResponse(url="/?error=SyncFailed:InvalidGroupID", status_code=303)
-    job_id, msg = group_sync.start_sync_job(chat_id, reason="manual", bot=bot_manager.bot)
+    job_id, msg = await run_blocking(group_sync.start_sync_job, chat_id, reason="manual", bot=bot_manager.bot)
     if job_id is None:
         return RedirectResponse(url=f"/?error=SyncFailed:{msg.replace(' ','_').replace(':','_')}", status_code=303)
     if "already exists" in msg:
@@ -1482,7 +1488,7 @@ async def remove_tracked_group(group_id: str = Form("")):
 async def rank_spam_status():
     try:
         from chat_activity import get_rank_spam_config
-        return JSONResponse(get_rank_spam_config())
+        return _json_response(await run_blocking(get_rank_spam_config))
     except Exception as e:
         return JSONResponse({"error": friendly_error(e)}, status_code=500)
 

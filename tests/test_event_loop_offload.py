@@ -15,11 +15,24 @@ import app as appmod
 
 
 def _async_endpoints(tree):
-    return [n for n in tree.body
-            if isinstance(n, ast.AsyncFunctionDef)
-            and any(isinstance(d, ast.Call)
-                    and getattr(getattr(d.func, "value", None), "id", "") == "app"
-                    for d in n.decorator_list)]
+    """Async route handlers plus `lifespan` (not decorator-marked, but async)."""
+    out = []
+    for n in tree.body:
+        if not isinstance(n, ast.AsyncFunctionDef):
+            continue
+        is_route = any(isinstance(d, ast.Call)
+                       and getattr(getattr(d.func, "value", None), "id", "") == "app"
+                       for d in n.decorator_list)
+        if is_route or n.name == "lifespan":
+            out.append(n)
+    return out
+
+
+def _root_name(func):
+    node = func
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
 
 
 class OffloadSourceTests(unittest.TestCase):
@@ -31,12 +44,18 @@ class OffloadSourceTests(unittest.TestCase):
                 if not isinstance(node, ast.Call):
                     continue
                 f = node.func
-                if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "db":
-                    raw.append((fn.name, "db." + f.attr))
-                if (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Attribute)
-                        and f.value.attr == "bot" and isinstance(f.value.value, ast.Name)
-                        and f.value.value.id == "bot_manager"):
-                    raw.append((fn.name, "bot." + f.attr))
+                root = _root_name(f)
+                # Any db.* / group_sync.* call — including db.conn.execute,
+                # which the previous check missed because the call's value
+                # is an Attribute (`db.conn`), not a bare Name (`db`).
+                if root in ("db", "group_sync") and isinstance(f, ast.Attribute):
+                    raw.append((fn.name, f"{root}.{f.attr}"))
+                elif (root == "bot_manager" and isinstance(f, ast.Attribute)
+                        and f.attr in ("start_bot", "stop_bot", "restart_bot")):
+                    raw.append((fn.name, "bot_manager." + f.attr))
+                elif isinstance(f, ast.Name) and f.id in ("get_rank_spam_config", "build_export"):
+                    # Locally-imported blocking helpers called by bare name.
+                    raw.append((fn.name, f.id))
         self.assertEqual(raw, [], f"blocking calls still on the event loop: {raw}")
 
     def test_helper_exists_and_is_used(self):
