@@ -1398,8 +1398,9 @@ async def api_sync_jobs(chat_id: Optional[str] = None, limit: int = 50):
 async def api_sync_group(chat_id: str = Form("")):
     """Manually trigger a sync job for a specific group (background)."""
     chat_id = chat_id.strip()
-    if not chat_id.isdigit():
-        return RedirectResponse(url="/?error=SyncFailed:InvalidGroupID", status_code=303)
+    # Supergroup IDs are negative (-100…): validate by parsing int, not
+    # `isdigit()` — `"‑100123".isdigit()` is False, which rejected every
+    # real supergroup submitted from the dashboard dropdown.
     try:
         int(chat_id)
     except ValueError:
