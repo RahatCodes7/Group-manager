@@ -34,7 +34,8 @@ def _reload_app(password, locked=False):
 class AuthTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
-        for k in ("ADMIN_PASSWORD", "AUTH_REQUIRE_PASSWORD"):
+        for k in ("ADMIN_PASSWORD", "AUTH_REQUIRE_PASSWORD",
+                  "ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL"):
             os.environ.pop(k, None)
 
     def test_password_required_and_public_paths_stay_open(self):
@@ -42,7 +43,11 @@ class AuthTests(unittest.TestCase):
         c = TestClient(appmod.app, follow_redirects=False)
         self.assertEqual(c.get("/api/users").status_code, 401)
         self.assertEqual(c.get("/leaderboard").status_code, 200)
-        self.assertEqual(c.get("/health").status_code, 200)
+        health = c.get("/health")
+        self.assertIn(health.status_code, (200, 503),
+                      "health must answer (200=DB up, 503=DB down), not error")
+        self.assertEqual(health.json().get("database"),
+                         "connected" if health.status_code == 200 else "unavailable")
 
     def test_session_is_signed_and_tamper_proof(self):
         appmod = _reload_app("s3cret")
@@ -63,13 +68,61 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(expired.get("/api/users").status_code, 401,
                          "expired session was accepted")
 
-    def test_legacy_cookie_upgraded_to_signed_session(self):
-        appmod = _reload_app("s3cret")
+    # ── legacy static cookie: bounded migration window ────────────────
+    def _legacy_client(self, appmod, deadline=None):
+        if deadline is None:
+            os.environ.pop("ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL", None)
+        else:
+            os.environ["ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL"] = deadline
         c = TestClient(appmod.app, follow_redirects=False)
         c.cookies.set("admin_auth", hashlib.sha256(b"s3cret").hexdigest())
+        return c
+
+    def test_legacy_cookie_rejected_by_default(self):
+        """No migration window configured => forever-cookie is dead."""
+        appmod = _reload_app("s3cret")
+        c = self._legacy_client(appmod)
         r = c.get("/api/users")
-        self.assertEqual(r.status_code, 200)
-        self.assertTrue(r.cookies.get("admin_session"), "legacy cookie not upgraded")
+        self.assertEqual(r.status_code, 401)
+        self.assertFalse(r.cookies.get("admin_session"))
+
+    def test_legacy_cookie_upgraded_within_migration_window(self):
+        appmod = _reload_app("s3cret")
+        c = self._legacy_client(appmod, str(int(time.time()) + 3600))
+        try:
+            r = c.get("/api/users")
+            self.assertEqual(r.status_code, 200)
+            session = r.cookies.get("admin_session")
+            self.assertTrue(session, "legacy cookie not upgraded inside window")
+            # The minted signed session authenticates on its own.
+            c2 = TestClient(appmod.app, follow_redirects=False)
+            c2.cookies.set("admin_session", session)
+            self.assertEqual(c2.get("/api/users").status_code, 200)
+        finally:
+            os.environ.pop("ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL", None)
+
+    def test_legacy_cookie_rejected_after_deadline(self):
+        appmod = _reload_app("s3cret")
+        c = self._legacy_client(appmod, str(int(time.time()) - 10))
+        try:
+            self.assertEqual(c.get("/api/users").status_code, 401)
+        finally:
+            os.environ.pop("ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL", None)
+
+    def test_public_path_does_not_mint_session_from_garbage_legacy_cookie(self):
+        """Regression: any admin_auth cookie used to be exchanged for a valid
+        session on any response (even public /health) without validation."""
+        appmod = _reload_app("s3cret")
+        os.environ["ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL"] = str(int(time.time()) + 3600)
+        try:
+            c = TestClient(appmod.app, follow_redirects=False)
+            c.cookies.set("admin_auth", "garbage-not-the-verifier")
+            r = c.get("/health")
+            self.assertFalse(r.cookies.get("admin_session"),
+                             "session minted from an invalid legacy cookie")
+            self.assertEqual(c.get("/api/users").status_code, 401)
+        finally:
+            os.environ.pop("ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL", None)
 
     def test_get_toggle_no_longer_mutates(self):
         appmod = _reload_app("s3cret")
@@ -82,7 +135,28 @@ class AuthTests(unittest.TestCase):
         c = TestClient(appmod.app, follow_redirects=False)
         self.assertEqual(c.get("/api/users").status_code, 503)
         self.assertEqual(c.get("/leaderboard").status_code, 200)
-        self.assertEqual(c.get("/health").status_code, 200)
+        health = c.get("/health")
+        self.assertIn(health.status_code, (200, 503),
+                      "health must answer (200=DB up, 503=DB down), not error")
+        self.assertEqual(health.json().get("database"),
+                         "connected" if health.status_code == 200 else "unavailable")
+
+    def test_health_reports_db_outage_as_503(self):
+        """A dead database must not report status=ok to healthchecks."""
+        appmod = _reload_app("s3cret")
+        c = TestClient(appmod.app, follow_redirects=False)
+        orig = appmod._db_alive_sync
+        try:
+            appmod._db_alive_sync = lambda: False
+            r = c.get("/health")
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(r.json().get("database"), "unavailable")
+            appmod._db_alive_sync = lambda: True
+            r = c.get("/health")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json().get("status"), "ok")
+        finally:
+            appmod._db_alive_sync = orig
 
     def test_login_rate_limited(self):
         appmod = _reload_app("s3cret")

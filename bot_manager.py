@@ -2,6 +2,7 @@ import threading
 import telebot
 from telebot import apihelper
 from database import db
+from duration import parse_duration_secs
 import logging
 import time
 import os
@@ -34,6 +35,14 @@ class BotManager:
         self.scheduler_thread = None
 
     def start_bot(self):
+        # Idempotent DDL for tic-tac-toe tables; owned here (and by the app
+        # lifespan) instead of at import time in bot_handlers.
+        try:
+            from tictactoe import init_db as _ttt_init_db
+            _ttt_init_db()
+        except Exception:
+            logger.exception("Tic-tac-toe DB init failed at bot start; "
+                             "games unavailable until the database is reachable")
         config = db.get_config()
         # The database is the runtime source of truth (seeded from the env
         # on first boot), so a Save & Apply in the dashboard takes effect on
@@ -190,22 +199,10 @@ class BotManager:
 
                 # ── CAPTCHA: check pending captchas for kick/mute timeouts ──
                 try:
-                    from datetime import datetime
-                    import re as _re
-
-                    def _parse_duration_secs(val):
-                        """Parse duration string like '5m', '2h', '1d' to seconds."""
-                        if not val:
-                            return None
-                        m = _re.match(r'^(\d+)([mhdwny]n?)$', str(val).strip().lower())
-                        if not m:
-                            return None
-                        v, u = int(m.group(1)), m.group(2)
-                        conv = {'m': 60, 'h': 3600, 'd': 86400, 'w': 604800, 'mn': 2592000, 'y': 31536000}
-                        return v * conv.get(u, 0)
+                    from datetime import datetime, timezone
 
                     def _parse_join_time(val):
-                        """Parse join_time from the DB (SQLite or PostgreSQL) into a naive UTC datetime.
+                        """Parse join_time from the DB (SQLite or PostgreSQL) into an aware UTC datetime.
 
                         SQLite stores 'YYYY-MM-DD HH:MM:SS'; PostgreSQL stores timestamps
                         with fractional seconds and/or a timezone suffix, which strptime
@@ -214,22 +211,26 @@ class BotManager:
                         if not val:
                             return None
                         s = str(val).strip()
+                        # join_time is stored as a UTC string (see
+                        # db.add_pending_captcha) — always return aware UTC
+                        # so elapsed math against datetime.now(timezone.utc)
+                        # is consistent (previously naive-vs-utcnow()).
                         for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'):
                             try:
-                                return datetime.strptime(s[:19], fmt)
+                                return datetime.strptime(s[:19], fmt).replace(tzinfo=timezone.utc)
                             except ValueError:
                                 pass
                         try:
                             dt = datetime.fromisoformat(s)
-                            if dt.tzinfo is not None:
-                                from datetime import timezone as _tz
-                                dt = dt.astimezone(_tz.utc).replace(tzinfo=None)
-                            return dt
                         except Exception:
                             return None
+                        if dt.tzinfo is None:
+                            return dt.replace(tzinfo=timezone.utc)
+                        return dt.astimezone(timezone.utc)
 
                     pending = db.get_all_pending_captchas()
-                    now = datetime.utcnow()
+                    now = datetime.now(timezone.utc)
+                    _group_data_cache = {}   # get_group once per chat per sweep
 
                     for pc in pending:
                         try:
@@ -241,13 +242,15 @@ class BotManager:
                                 continue
                             elapsed = (now - join_time).total_seconds()
 
-                            group_data   = db.get_group(chat_id)
+                            if chat_id not in _group_data_cache:
+                                _group_data_cache[chat_id] = db.get_group(chat_id) or {}
+                            group_data   = _group_data_cache[chat_id]
                             kick_enabled = group_data.get('captcha_kick', 0)
                             kick_time    = group_data.get('captcha_kick_time', '')
                             mute_time    = group_data.get('captcha_mute_time', '')
 
-                            kick_secs = _parse_duration_secs(kick_time)
-                            mute_secs = _parse_duration_secs(mute_time)
+                            kick_secs = parse_duration_secs(kick_time)
+                            mute_secs = parse_duration_secs(mute_time)
 
                             # Priority: kick > mute auto-unmute
                             if kick_enabled and kick_secs and elapsed >= kick_secs:

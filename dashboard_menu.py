@@ -210,7 +210,6 @@ def _is_bot_running():
 # Auto-collect registered commands from the actual source files
 # ─────────────────────────────────────────────────────────────
 
-_COMMAND_SOURCE_FILES = ("bot_handlers.py", "chat_activity.py")
 
 
 # Canonical aliases, taken from the actual handler registrations in the source.
@@ -231,33 +230,79 @@ _ALIAS_CANONICAL = {
 }
 
 
-def _source_commands():
-    """Scan the bot source files for registered command handlers.
+class _CollectorBot:
+    """Stand-in bot that only records handler registrations.
 
-    Returns a stable, de-duplicated list of command names that are actually
-    wired to handlers — the dashboard never advertises a command that does
-    not exist.
+    Mirrors the decorator-factory surface register_handlers() and
+    register_chat_handlers() use at registration time (the same surface
+    tests/fake_telegram.FakeBot implements). No token, no network.
     """
-    import pathlib
 
-    commands = []
-    seen = set()
-    for filename in _COMMAND_SOURCE_FILES:
-        try:
-            text = pathlib.Path(filename).read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            continue
-        for match in re.finditer(r"commands=\[(.*?)\]", text, re.DOTALL):
-            for token in re.findall(r"['\"]([^'\"]+)['\"]", match.group(1)):
-                if token not in seen:
-                    seen.add(token)
-                    commands.append(token)
-    return commands
+    def __init__(self):
+        self.command_names = []
+        self.message_handler = self._registrar(record_commands=True)
+        self.callback_query_handler = self._registrar()
+        self.chat_member_handler = self._registrar()
+        self.my_chat_member_handler = self._registrar()
+        self.edited_message_handler = self._registrar()
+        self.channel_post_handler = self._registrar()
+        self.middleware_handler = self._registrar()
+
+    def _registrar(self, record_commands=False):
+        def factory(*a, **kw):
+            def deco(fn):
+                if record_commands:
+                    self.command_names.extend(kw.get("commands") or [])
+                return fn
+            return deco
+        return factory
+
+    def set_my_commands(self, commands, **kw):
+        pass
+
+    def __getattr__(self, name):
+        # Any other registrar accessed at registration time: swallow it
+        # as a decorator factory instead of crashing menu building.
+        return self._registrar()
+
+
+_registered_cache = None
+_registered_lock = threading.Lock()
+
+
+def _registered_commands():
+    """Command names actually registered with the bot (source of truth).
+
+    Built once per process by running the real registration functions
+    against _CollectorBot, so the dashboard advertises exactly the
+    commands that exist. (Previously a regex scan of the source files,
+    which missed dynamically built command lists.) Imports are lazy:
+    bot_handlers imports this module at top level.
+    """
+    global _registered_cache
+    if _registered_cache is None:
+        with _registered_lock:
+            if _registered_cache is None:
+                from chat_activity import register_chat_handlers
+                from bot_handlers import register_handlers
+
+                collector = _CollectorBot()
+                register_handlers(collector)
+                register_chat_handlers(collector)
+                seen = set()
+                ordered = []
+                for name in collector.command_names:
+                    cmd = str(name).lower()
+                    if cmd and cmd not in seen:
+                        seen.add(cmd)
+                        ordered.append(cmd)
+                _registered_cache = ordered
+    return list(_registered_cache)
 
 
 # ── Real metadata per command (verified against the handlers) ──
 # Each entry is honest: name, category, description, usage, args, example,
-# required permissions. Any command found in the source but missing from
+# required permissions. Any registered command missing from
 # this catalog is shown under "Other Features" with a generic honest label.
 _COMMANDS = [
     {
@@ -605,8 +650,8 @@ _COMMAND_CATEGORIES = {
 
 
 def _all_commands():
-    """All real commands from the source, with real metadata where available."""
-    source = _source_commands()
+    """All registered commands, with real metadata where available."""
+    source = _registered_commands()
     by_name = {c["name"]: c for c in _COMMANDS}
     seen = set()
     out = []

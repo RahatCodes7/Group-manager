@@ -14,7 +14,6 @@ This module does not modify any existing bot feature. It plugs into the bot
 through `register_chat_handlers(bot)` and `track_group_message(bot, message)`.
 """
 
-import collections
 import html
 import io
 import logging
@@ -26,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from database import db
+from env_parse import env_float, env_int
 from memory_guard import BoundDict, BoundedDequeMap
 
 logger = logging.getLogger(__name__)
@@ -37,9 +37,9 @@ logger = logging.getLogger(__name__)
 # their messages will NOT count toward chat rankings for RANK_SPAM_COOLDOWN seconds.
 # This catches sticker/text/gif spam regardless of content (not just duplicates).
 # Configurable via env vars + dashboard (DB overrides env). Defaults: 4 msgs / 4 sec -> 10 min block.
-_RANK_SPAM_MAX_DEFAULT = int(os.getenv("RANK_SPAM_MAX", "4").strip() or "4")
-_RANK_SPAM_WINDOW_DEFAULT = float(os.getenv("RANK_SPAM_WINDOW", "4.0").strip() or "4.0")
-_RANK_SPAM_COOLDOWN_DEFAULT = int(os.getenv("RANK_SPAM_COOLDOWN", "600").strip() or "600")  # 600s = 10 min
+_RANK_SPAM_MAX_DEFAULT = env_int("RANK_SPAM_MAX", 4)
+_RANK_SPAM_WINDOW_DEFAULT = env_float("RANK_SPAM_WINDOW", 4.0)
+_RANK_SPAM_COOLDOWN_DEFAULT = env_int("RANK_SPAM_COOLDOWN", 600)  # 600s = 10 min
 
 # Keep old names as aliases for env fallback compatibility
 _RANK_SPAM_MAX = _RANK_SPAM_MAX_DEFAULT

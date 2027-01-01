@@ -61,6 +61,27 @@ def serialize_message(row):
     }
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "|", "%")
+_FORMULA_LEADING = " \t\r\n\x0b\x0c"
+
+
+def csv_safe(value):
+    """Neutralize spreadsheet formula injection in exported cell values.
+
+    Message text and display names are attacker-controlled; a cell whose
+    text starts with =, +, -, @, | or % (optionally after whitespace or
+    control characters) is executed as a formula by Excel/Sheets when the
+    admin opens the export. Prefix such values with a single quote, which
+    spreadsheet apps treat as a text marker and do not display.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip(_FORMULA_LEADING)
+    if stripped and stripped[0] in _FORMULA_PREFIXES:
+        return "'" + value
+    return value
+
+
 def safe_filename(title, chat_id):
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", (title or "").strip()).strip("_") or "chat"
     return f"{base[:60]}_{chat_id}"
@@ -82,17 +103,9 @@ def build_export(rows, fmt, chat_title="", chat_id=""):
     if fmt == "csv":
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow([
-            "id", "sent_at", "chat_id", "chat_title", "message_id", "user_id", "user_name",
-            "username", "content_type", "text", "reply_to_message_id", "reply_to_user_name",
-            "reply_to_text",
-        ])
+        writer.writerow(_CSV_HEADER)
         for r in rows:
-            writer.writerow([
-                r["id"], format_sent_at(r["sent_at"]), r["chat_id"], r["chat_title"],
-                r["message_id"], r["user_id"], r["user_name"], r["username"], r["content_type"],
-                r["text"], r["reply_to_message_id"] or "", r["reply_to_user_name"], r["reply_to_text"],
-            ])
+            writer.writerow(_csv_row(r))
         # UTF-8 BOM so Excel shows Bengali / emoji text correctly
         return buf.getvalue().encode("utf-8-sig"), "text/csv", "csv"
 
@@ -114,3 +127,73 @@ def build_export(rows, fmt, chat_title="", chat_id=""):
         lines.append(line)
     data = "\n".join(lines).encode("utf-8")
     return data, "text/plain", "txt"
+
+_CSV_HEADER = [
+    "id", "sent_at", "chat_id", "chat_title", "message_id", "user_id", "user_name",
+    "username", "content_type", "text", "reply_to_message_id", "reply_to_user_name",
+    "reply_to_text",
+]
+
+
+def _csv_row(r):
+    return [
+        r["id"], format_sent_at(r["sent_at"]), r["chat_id"], csv_safe(r["chat_title"]),
+        r["message_id"], r["user_id"], csv_safe(r["user_name"]), csv_safe(r["username"]),
+        r["content_type"], csv_safe(r["text"]), r["reply_to_message_id"] or "",
+        csv_safe(r["reply_to_user_name"]), csv_safe(r["reply_to_text"]),
+    ]
+
+
+def iter_export(rows, fmt, chat_title="", chat_id="", total=None):
+    """Yield export text chunks incrementally from a row iterator.
+
+    Streaming counterpart of build_export(): peak memory is one row, not
+    the whole chat. `total` (row count, e.g. from a COUNT query) is needed
+    for the txt/json headers. Chunks are str; encode at the edge. The CSV
+    BOM is included as "\ufeff" so .encode("utf-8") matches build_export.
+    """
+    if fmt == "json":
+        header = {
+            "chat_id": chat_id,
+            "chat_title": chat_title,
+            "exported_at": iso_utc(datetime.now(timezone.utc)),
+            "message_count": int(total or 0),
+        }
+        yield json.dumps(header, ensure_ascii=False)[:-1] + ', "messages": ['
+        first = True
+        for r in rows:
+            yield ("" if first else ",") + json.dumps(serialize_message(r), ensure_ascii=False)
+            first = False
+        yield "]}"
+        return
+
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(_CSV_HEADER)
+        yield "\ufeff" + buf.getvalue()
+        buf.seek(0); buf.truncate(0)
+        for r in rows:
+            writer.writerow(_csv_row(r))
+            yield buf.getvalue()
+            buf.seek(0); buf.truncate(0)
+        return
+
+    # default: plain text transcript
+    lines = [
+        f"Chat: {chat_title or chat_id} (ID {chat_id})",
+        f"Messages: {int(total or 0)}",
+        f"Exported: {format_sent_at(datetime.now(timezone.utc))}",
+        "-" * 60,
+    ]
+    yield "\n".join(lines) + "\n"
+    for r in rows:
+        who = r["user_name"] or "User"
+        if r["username"]:
+            who += f" (@{r['username']})"
+        line = f"[{format_sent_at(r['sent_at'])}] {who}: {r['text']}"
+        if r["reply_to_message_id"]:
+            target = r["reply_to_user_name"] or "message"
+            line += f"\n    ↳ reply to {target}: {r['reply_to_text']}"
+        yield line + "\n"
+

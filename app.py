@@ -1,5 +1,5 @@
-from dotenv import load_dotenv
-load_dotenv()
+# NOTE: .env loading happens in database.py (imported below) so the bot and
+# dashboard share one code path; do not load_dotenv() again here.
 
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Form, Response
@@ -20,13 +20,16 @@ import hashlib
 import hmac
 import time as _time
 import threading
+from urllib.parse import urlparse
 from tictactoe import init_db
 from user_errors import friendly_error
+from env_parse import env_int
+import logging
 
-try:
-    init_db()
-except Exception:
-    pass
+logger = logging.getLogger(__name__)
+
+# Tic-tac-toe tables are created in lifespan startup (_startup_sync), not at
+# import time: importing this module must not perform DB I/O.
 
 # Admin panel protection (set ADMIN_PASSWORD or DASHBOARD_PASSWORD in env to enable)
 ADMIN_PASSWORD = (os.getenv("ADMIN_PASSWORD") or os.getenv("DASHBOARD_PASSWORD") or "").strip()
@@ -43,7 +46,7 @@ AUTH_REQUIRE_PASSWORD = (
 )
 
 SESSION_COOKIE = "admin_session"
-SESSION_TTL_SECONDS = int(os.getenv("ADMIN_SESSION_HOURS", "720").strip() or "720") * 3600
+SESSION_TTL_SECONDS = env_int("ADMIN_SESSION_HOURS", 720, min_value=1) * 3600
 
 
 def _auth_locked() -> bool:
@@ -53,9 +56,44 @@ def _auth_locked() -> bool:
 
 
 def _password_verifier_v1() -> str:
-    """Legacy cookie value (pre-session), kept only so existing sessions are
-    not kicked out on upgrade; replaced by a signed session on next request."""
+    """Legacy static cookie value (pre-session). It never expires on its own,
+    so it is honored only inside the ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL
+    window (see _legacy_cookie_accepted) and then upgraded to a signed,
+    expiring session. Outside the window it is rejected outright."""
     return hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest()
+
+
+def _legacy_cookie_accepted() -> bool:
+    """True while the legacy admin_auth cookie may still be honored.
+
+    ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL is a unix timestamp or an ISO-8601
+    UTC datetime. Unset/invalid/past => the legacy cookie is dead and only
+    signed sessions authenticate. Read per-call so the deadline can be
+    extended or revoked without a restart.
+    """
+    raw = os.getenv("ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL", "").strip()
+    if not raw:
+        return False
+    try:
+        deadline = float(raw)
+    except ValueError:
+        try:
+            from datetime import datetime, timezone
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        deadline = dt.timestamp()
+    return _time.time() < deadline
+
+
+def _legacy_cookie_valid(request: Request) -> bool:
+    """True when the request carries the correct legacy admin_auth value."""
+    if not ADMIN_PASSWORD:
+        return False
+    legacy = request.cookies.get("admin_auth", "")
+    return bool(legacy) and hmac.compare_digest(legacy, _password_verifier_v1())
 
 
 def _session_valid(request: Request) -> bool:
@@ -87,8 +125,7 @@ def _is_admin_authenticated(request: Request) -> bool:
         return not AUTH_REQUIRE_PASSWORD  # no password + fail-closed => deny
     if _session_valid(request):
         return True
-    legacy = request.cookies.get("admin_auth", "")
-    if legacy and hmac.compare_digest(legacy, _password_verifier_v1()):
+    if _legacy_cookie_accepted() and _legacy_cookie_valid(request):
         return True
     return False
 
@@ -144,6 +181,83 @@ def _admin_guard(request: Request):
     return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
 
 
+def _cookie_secure(request: Request) -> bool:
+    """Whether to set the Secure flag on the admin session cookie.
+
+    ADMIN_COOKIE_SECURE=1/0 overrides explicitly. Otherwise Secure is set
+    when the request arrived over HTTPS directly or via X-Forwarded-Proto
+    (TLS-terminating proxies such as Render) — the previous scheme-only
+    check silently dropped Secure behind such proxies.
+    """
+    env = os.getenv("ADMIN_COOKIE_SECURE", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    if request.url.scheme == "https":
+        return True
+    return request.headers.get("x-forwarded-proto", "").strip().lower() == "https"
+
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data:; "
+        "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    ),
+}
+
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
+
+
+def _add_security_headers(response, request: Request):
+    """Baseline browser hardening headers (endpoints may override)."""
+    for key, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    if _cookie_secure(request):
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
+def _origin_is_same_site(request: Request) -> bool:
+    """True when Origin/Referer (when present) matches this request's Host.
+
+    Browsers always send Origin on POSTs, and the dashboard's own fetch()
+    calls are same-site, so legitimate traffic passes. Non-browser API
+    clients send neither header and are allowed through (the session cookie
+    is HttpOnly + SameSite=Lax, so a cross-site form post cannot ride it
+    without a matching Origin).
+    """
+    host = request.headers.get("host", "")
+    for header in ("origin", "referer"):
+        value = request.headers.get(header, "").strip()
+        if not value:
+            continue
+        try:
+            parsed = urlparse(value)
+        except Exception:
+            return False
+        if parsed.netloc and host and parsed.netloc != host:
+            return False
+    return True
+
+
+def _csrf_guard(request: Request):
+    """403 for cross-site state-changing requests carrying the admin cookie."""
+    if not ADMIN_PASSWORD or request.method in _SAFE_METHODS:
+        return None
+    if not _is_admin_authenticated(request):
+        return None  # unauthenticated requests are already rejected/redirected
+    if not _origin_is_same_site(request):
+        return JSONResponse({"ok": False, "error": "Cross-site request rejected"},
+                            status_code=403)
+    return None
+
+
 # ─────────────────────────────────────────────────────────────
 # HELPER: parse Telegram message links
 # ─────────────────────────────────────────────────────────────
@@ -176,9 +290,9 @@ def parse_telegram_link(link: str):
 # APP SETUP
 # ─────────────────────────────────────────────────────────────
 
-@asynccontextmanager
-async def lifespan(application: FastAPI):
-    import os
+def _startup_sync():
+    """Blocking startup seeding + bot start. Runs via run_blocking() from
+    lifespan so DB/network work never stalls the event loop at boot."""
     env_token = os.environ.get("BOT_TOKEN", "").strip()
 
     if env_token:
@@ -212,15 +326,25 @@ async def lifespan(application: FastAPI):
         if db.get_config().get("is_running", False):
             db.update_config("is_running", False)
 
+    # Tic-tac-toe tables (idempotent DDL, off-loop via lifespan).
+    try:
+        init_db()
+    except Exception:
+        logger.exception("Tic-tac-toe DB init failed at startup; "
+                         "games unavailable until the database is reachable")
+
     # Mark orphaned sync jobs (e.g. killed mid-run) as interrupted so the
     # dashboard never shows a phantom 'running' job that no worker owns.
     try:
         group_sync.mark_stale_jobs_on_startup()
     except Exception as e:
-        print(f"⚠️ Could not mark stale sync jobs: {e}")
+        logger.error(f"⚠️ Could not mark stale sync jobs: {e}", exc_info=True)
 
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    await run_blocking(_startup_sync)
     yield
-    bot_manager.stop_bot()
+    await run_blocking(bot_manager.stop_bot)
 
 
 app = FastAPI(lifespan=lifespan, title="GroupBot Dashboard", version="8.0")
@@ -241,16 +365,51 @@ async def run_blocking(fn, *args, **kwargs):
     return await run_in_threadpool(lambda: fn(*args, **kwargs))
 
 
+from fastapi.encoders import jsonable_encoder
+
+
+def _json_response(data, status_code=200):
+    """JSONResponse that survives real DB rows.
+
+    psycopg2 returns `datetime` objects for TIMESTAMP columns; plain
+    `JSONResponse(content=…)` uses `json.dumps` and raised TypeError
+    (500) on /api/users whenever any user row existed. `jsonable_encoder`
+    converts datetimes etc. to ISO strings first.
+    """
+    return JSONResponse(content=jsonable_encoder(data), status_code=status_code)
+
+
 # Leaderboard image: tiny TTL cache + a render concurrency cap so the public
 # endpoint cannot be used to burn CPU unboundedly.
-IMAGE_CACHE_TTL_SECONDS = int(os.getenv("LEADERBOARD_IMAGE_CACHE_SECONDS", "60").strip() or "60")
+IMAGE_CACHE_TTL_SECONDS = env_int("LEADERBOARD_IMAGE_CACHE_SECONDS", 60)
 _IMAGE_CACHE = {}
 _image_render_semaphore = asyncio.Semaphore(
-    max(1, int(os.getenv("LEADERBOARD_IMAGE_MAX_CONCURRENCY", "2").strip() or "2"))
+    max(1, env_int("LEADERBOARD_IMAGE_MAX_CONCURRENCY", 2))
 )
 
 os.makedirs("templates", exist_ok=True)
 templates = Jinja2Templates(directory="templates")
+
+
+def _js_attr_string(value) -> str:
+    """JSON string literal safe inside a double-quoted HTML attribute.
+
+    Used as `{{ value|jsattr }}` in inline handlers, e.g.
+    onclick="fn({{ gid|jsattr }}, {{ name|jsattr }})". `htmlsafe_json_dumps`
+    neutralizes <, >, &, ' (script-context safety); the `"` -> `&quot;`
+    pass keeps delimiters from terminating the attribute — browsers decode
+    the entities back to `"` before the handler runs, so JS receives the
+    exact original string. (The in-template |tojson|replace chain cannot
+    do this: autoescaping escapes the replacement text itself.)
+    """
+    from jinja2.utils import htmlsafe_json_dumps
+    from markupsafe import Markup
+    # str() first: Markup.replace() would escape the '&' in '&quot;'.
+    raw = str(htmlsafe_json_dumps(str(value or "")))
+    return Markup(raw.replace('"', "&quot;"))
+
+
+templates.env.filters["jsattr"] = _js_attr_string
 
 
 @app.middleware("http")
@@ -262,46 +421,64 @@ async def admin_auth_middleware(request: Request, call_next):
     """
     guard = _admin_guard(request)
     if guard is not None:
-        return guard
+        return _add_security_headers(guard, request)
+    csrf = _csrf_guard(request)
+    if csrf is not None:
+        return _add_security_headers(csrf, request)
     response = await call_next(request)
-    # Transparent upgrade: an admin still holding the old static cookie gets a
-    # signed, expiring session on their next request.
-    if ADMIN_PASSWORD and request.cookies.get("admin_auth") and not request.cookies.get(SESSION_COOKIE):
-        response.set_cookie(
-            SESSION_COOKIE, _new_session_cookie_value(),
-            httponly=True, max_age=SESSION_TTL_SECONDS, samesite="lax",
-            secure=request.url.scheme == "https",
-        )
-        response.delete_cookie("admin_auth")
-    return response
+    # Transparent upgrade inside the migration window: a *valid* legacy
+    # cookie is exchanged for a signed, expiring session exactly once.
+    # (Previously any admin_auth cookie — even garbage, even on public
+    # paths like /health — was exchanged for a valid session.)
+    if ADMIN_PASSWORD and request.cookies.get("admin_auth"):
+        if _legacy_cookie_accepted() and _legacy_cookie_valid(request) \
+                and not _session_valid(request):
+            response.set_cookie(
+                SESSION_COOKIE, _new_session_cookie_value(),
+                httponly=True, max_age=SESSION_TTL_SECONDS, samesite="lax",
+                secure=_cookie_secure(request),
+            )
+            response.delete_cookie("admin_auth")
+        elif not _legacy_cookie_accepted():
+            # Migration over: actively clear the dead credential.
+            response.delete_cookie("admin_auth")
+    return _add_security_headers(response, request)
 
 
 # ─────────────────────────────────────────────────────────────
 # HEALTH / PING — Required by Render, prevents 405 on health checks
 # ─────────────────────────────────────────────────────────────
 
+def _db_alive_sync():
+    """Blocking DB probe (threadpool only): SELECT 1 on a borrowed conn."""
+    try:
+        if not db._check_conn():
+            return False
+        c = db.conn.execute("SELECT 1")
+        if hasattr(c, "fetchone"):
+            c.fetchone()
+        db.conn.rollback()
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            db.release_conn()
+        except Exception:
+            pass
+
+
 @app.get("/health")
 async def health_check():
     # Touch the database so a keep-alive ping keeps the database (e.g. Neon)
     # awake even when the bot has no message traffic.
-    db_alive = False
-    try:
-        if await run_blocking(db._check_conn):
-            c = db.conn.execute("SELECT 1")
-            if hasattr(c, "fetchone"):
-                c.fetchone()
-            try:
-                db.conn.rollback()
-            except Exception:
-                pass
-            db_alive = True
-    except Exception:
-        try:
-            db.conn.rollback()
-        except Exception:
-            pass
-        db_alive = False
-    return {"status": "ok", "database": "connected" if db_alive else "unavailable"}
+    db_alive = await run_blocking(_db_alive_sync)
+    if not db_alive:
+        # Never report "ok" for a dead database: platform healthchecks
+        # (Render, Docker HEALTHCHECK) must be able to see the outage.
+        return JSONResponse(
+            {"status": "unavailable", "database": "unavailable"}, status_code=503)
+    return {"status": "ok", "database": "connected"}
 
 @app.get("/ping")
 async def ping():
@@ -344,11 +521,33 @@ _login_attempts = {}
 _login_lock = threading.Lock()
 
 
+def _trusted_proxy_count() -> int:
+    try:
+        return max(0, int(os.getenv("TRUSTED_PROXY_COUNT", "0").strip() or "0"))
+    except ValueError:
+        return 0
+
+
 def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """Best-effort real client IP for login throttling.
+
+    X-Forwarded-For is honored only when TRUSTED_PROXY_COUNT > 0 (the
+    number of trusted proxy hops in front of this app — 1 on Render): the
+    entry that many hops back is used, so client-supplied spoofed entries
+    prepended to the header are ignored. Without trusted proxies the
+    header is attacker-controlled and ignored entirely (previously the
+    first entry was trusted unconditionally, letting attackers reset
+    their throttle bucket per request).
+    """
+    peer = request.client.host if request.client else ""
+    hops = _trusted_proxy_count()
+    if hops > 0:
+        fwd = [p.strip() for p in
+               request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+        chain = fwd + ([peer] if peer else [])
+        if chain:
+            return chain[max(0, len(chain) - 1 - hops)]
+    return peer or "unknown"
 
 
 def _login_throttled(ip: str) -> bool:
@@ -362,6 +561,12 @@ def _login_throttled(ip: str) -> bool:
 def _record_login_failure(ip: str):
     with _login_lock:
         _login_attempts.setdefault(ip, []).append(_time.time())
+        if len(_login_attempts) > 10000:  # bound memory: prune stale, then oldest
+            cutoff = _time.time() - _LOGIN_WINDOW_SECONDS
+            for k in [k for k, v in _login_attempts.items() if not v or v[-1] < cutoff]:
+                _login_attempts.pop(k, None)
+            while len(_login_attempts) > 10000:
+                _login_attempts.pop(next(iter(_login_attempts)), None)
 
 
 @app.post("/login")
@@ -382,7 +587,7 @@ async def login_action(request: Request, password: str = Form("")):
         resp.set_cookie(
             SESSION_COOKIE, _new_session_cookie_value(),
             httponly=True, max_age=SESSION_TTL_SECONDS, samesite="lax",
-            secure=request.url.scheme == "https",
+            secure=_cookie_secure(request),
         )
         resp.delete_cookie("admin_auth")
         return resp
@@ -390,8 +595,10 @@ async def login_action(request: Request, password: str = Form("")):
     _record_login_failure(ip)
     return RedirectResponse(url="/login?error=1", status_code=303)
 
-@app.get("/logout")
+@app.post("/logout")
 async def logout():
+    # POST-only: a GET that mutates state is a CSRF/logout-CSRF vector
+    # (any site could log the admin out with an <img> tag).
     resp = RedirectResponse(url="/login", status_code=302)
     resp.delete_cookie(SESSION_COOKIE)
     resp.delete_cookie("admin_auth")
@@ -487,7 +694,7 @@ async def dashboard(request: Request, search: Optional[str] = None):
     # Ranking anti-spam live config (DB overrides env)
     try:
         from chat_activity import get_rank_spam_config
-        rank_spam_config = get_rank_spam_config()
+        rank_spam_config = await run_blocking(get_rank_spam_config)
     except Exception:
         rank_spam_config = {"max": 4, "window": 4.0, "cooldown": 600}
 
@@ -536,12 +743,12 @@ async def api_groups():
 
 @app.get("/api/users")
 async def api_users():
-    return JSONResponse(content=await run_blocking(db.get_all_users))
+    return _json_response(await run_blocking(db.get_all_users))
 
 
 @app.get("/api/warnings")
 async def api_warnings():
-    return JSONResponse(content=await run_blocking(db.get_warnings_leaderboard))
+    return _json_response(await run_blocking(db.get_warnings_leaderboard))
 
 
 
@@ -796,7 +1003,7 @@ async def sync_data():
     failures = []
     for gid in groups:
         try:
-            job_id, msg = group_sync.start_sync_job(str(gid), reason="bulk", bot=bot_manager.bot)
+            job_id, msg = await run_blocking(group_sync.start_sync_job, str(gid), reason="bulk", bot=bot_manager.bot)
             if job_id is None:
                 failures.append(str(gid))
             elif "already exists" in msg:
@@ -1079,7 +1286,7 @@ async def lock_status(chat_id: str):
 async def active_moderation():
     mutes = await run_blocking(db.get_all_active_mutes)
     bans = await run_blocking(db.get_all_active_bans)
-    return JSONResponse({"mutes": mutes, "bans": bans})
+    return _json_response({"mutes": mutes, "bans": bans})
 
 
 @app.post("/api/unmute")
@@ -1294,7 +1501,7 @@ async def download_database():
 
 @app.get("/api/messages/chats")
 async def api_message_chats():
-    from message_log import serialize_message, format_sent_at, iso_utc
+    from message_log import format_sent_at, iso_utc
     rows = await run_blocking(db.list_message_conversations, limit=5000)
     chats = {}
     for r in rows:
@@ -1357,17 +1564,28 @@ async def api_messages(chat_id: str, before: Optional[int] = None, limit: int = 
 
 @app.get("/api/messages/export")
 async def api_messages_export(chat_id: str, format: str = "txt"):
-    from message_log import build_export
+    from message_log import iter_export, safe_filename
+    from fastapi.responses import StreamingResponse
     fmt = (format or "txt").lower()
     if fmt not in ("txt", "json", "csv"):
         return JSONResponse({"ok": False, "error": "format must be txt, json or csv"}, status_code=400)
-    rows = await run_blocking(db.iter_chat_messages_for_export, chat_id)
-    title = rows[-1]["chat_title"] if rows else ""
-    data, media_type, ext = build_export(rows, fmt, chat_title=title, chat_id=str(chat_id))
-    from message_log import safe_filename
-    filename = f"{safe_filename(title, chat_id)}_messages.{ext}"
-    return Response(
-        content=data,
+    # Streamed in 1000-row batches: peak memory is one batch + one formatted
+    # row (previously the whole chat up to 200k rows sat in RAM, twice).
+    title = await run_blocking(db.get_chat_title, chat_id) or ""
+    total = await run_blocking(db.count_chat_messages, chat_id)
+    media_type = {"txt": "text/plain", "json": "application/json", "csv": "text/csv"}[fmt]
+    filename = f"{safe_filename(title, chat_id)}_messages.{fmt}"
+
+    def _stream():
+        # Sync generator: Starlette iterates it in a threadpool, so the DB
+        # batches never touch the event loop (and the DB lock is released
+        # between batches rather than held for the whole download).
+        for chunk in iter_export(db.iter_chat_messages_for_export(chat_id), fmt,
+                                 chat_title=title, chat_id=str(chat_id), total=total):
+            yield chunk.encode("utf-8")
+
+    return StreamingResponse(
+        _stream(),
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
@@ -1385,7 +1603,7 @@ async def api_sync_status():
     number. `members_total` (from the Bot API) is null unless Telegram
     actually provided it (supergroup count).
     """
-    return group_sync.get_sync_dashboard_data()
+    return await run_blocking(group_sync.get_sync_dashboard_data)
 
 
 @app.get("/api/sync_jobs")
@@ -1398,13 +1616,14 @@ async def api_sync_jobs(chat_id: Optional[str] = None, limit: int = 50):
 async def api_sync_group(chat_id: str = Form("")):
     """Manually trigger a sync job for a specific group (background)."""
     chat_id = chat_id.strip()
-    if not chat_id.isdigit():
-        return RedirectResponse(url="/?error=SyncFailed:InvalidGroupID", status_code=303)
+    # Supergroup IDs are negative (-100…): validate by parsing int, not
+    # `isdigit()` — `"‑100123".isdigit()` is False, which rejected every
+    # real supergroup submitted from the dashboard dropdown.
     try:
         int(chat_id)
     except ValueError:
         return RedirectResponse(url="/?error=SyncFailed:InvalidGroupID", status_code=303)
-    job_id, msg = group_sync.start_sync_job(chat_id, reason="manual", bot=bot_manager.bot)
+    job_id, msg = await run_blocking(group_sync.start_sync_job, chat_id, reason="manual", bot=bot_manager.bot)
     if job_id is None:
         return RedirectResponse(url=f"/?error=SyncFailed:{msg.replace(' ','_').replace(':','_')}", status_code=303)
     if "already exists" in msg:
@@ -1418,7 +1637,7 @@ async def api_sync_group(chat_id: str = Form("")):
 
 @app.get("/api/tracking/status")
 async def tracking_status():
-    return JSONResponse(await run_blocking(db.get_tracking_config))
+    return _json_response(await run_blocking(db.get_tracking_config))
 
 @app.post("/api/tracking/destination")
 async def set_tracking_destination(dest_id: str = Form("")):
@@ -1467,7 +1686,7 @@ async def remove_tracked_group(group_id: str = Form("")):
 async def rank_spam_status():
     try:
         from chat_activity import get_rank_spam_config
-        return JSONResponse(get_rank_spam_config())
+        return _json_response(await run_blocking(get_rank_spam_config))
     except Exception as e:
         return JSONResponse({"error": friendly_error(e)}, status_code=500)
 
@@ -1530,7 +1749,7 @@ async def api_rankings(chat_id: str, mode: str = "overall", limit: int = 10, off
         entries = await run_blocking(db.get_chat_rankings, chat_id, mode=mode, ref_key=ref_key, limit=limit, offset=offset)
         total = await run_blocking(db.get_chat_total_messages, chat_id, mode=mode, ref_key=ref_key)
         total_users = await run_blocking(db.count_chat_rankings, chat_id, mode=mode, ref_key=ref_key)
-        return JSONResponse({"ok": True, "entries": entries, "total": total, "total_users": total_users, "mode": mode})
+        return _json_response({"ok": True, "entries": entries, "total": total, "total_users": total_users, "mode": mode})
     except Exception as e:
         return JSONResponse({"ok": False, "error": friendly_error(e)}, status_code=500)
 

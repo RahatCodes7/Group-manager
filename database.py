@@ -12,10 +12,16 @@ import contextlib
 import os
 import sys
 import json
+import logging
 import threading
 import time as _time
 import uuid
 from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
+
+from env_parse import env_int
+from memory_guard import BoundDict
 
 # Load .env so DATABASE_URL is picked up even when running the bot standalone
 try:
@@ -69,13 +75,18 @@ class _Conn:
         try:
             self.raw.commit()
         except Exception:
-            pass
+            logger.exception("DB commit failed; transaction was NOT persisted")
+            try:
+                self.raw.rollback()
+            except Exception:
+                pass
+            raise
 
     def rollback(self):
         try:
             self.raw.rollback()
         except Exception:
-            pass
+            logger.exception("DB rollback failed (connection may be dead)")
 
     def close(self):
         try:
@@ -95,79 +106,197 @@ class _Conn:
 
 # ------------------------------------------------------------------
 # In-memory TTL caches (hot reads only — NOT a database)
-# ------------------------------------------------------------------
-class _Cache:
-    """Thread-safe TTL cache for hot data (groups, config)."""
-
-    def __init__(self, ttl=30):
-        self._store = {}
-        self._lock = threading.Lock()
-        self._ttl = ttl
-
-    def get(self, key):
-        with self._lock:
-            entry = self._store.get(key)
-            if entry and entry[1] > _time.time():
-                return entry[0]
-            self._store.pop(key, None)
-            return None
-
-    def set(self, key, value, ttl=None):
-        with self._lock:
-            self._store[key] = (value, _time.time() + (ttl or self._ttl))
-
-    def invalidate(self, key):
-        with self._lock:
-            self._store.pop(key, None)
-
-    def clear(self):
-        with self._lock:
-            self._store.clear()
-
+# BoundDict (memory_guard) provides TTL expiry, a hard key cap and
+# locking; it replaced the former module-local cache classes (there
+# was a second copy in bot_handlers.py).
+_group_cache = BoundDict(max_keys=10000, ttl=15)
+_config_cache = BoundDict(max_keys=10000, ttl=60)
 
 # Unique identity for THIS process run. Sync jobs record it as owner_id so one
 # instance never reaps another instance's live job at startup.
 PROCESS_INSTANCE_ID = f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
 
-_group_cache = _Cache(ttl=15)
-_config_cache = _Cache(ttl=60)
+
+# ── Tic-tac-toe schema (single source of truth) ───────────────────
+# Used by _migrate_schema() at startup and by tictactoe.init_db()
+# (via Database.init_ttt_tables); the SQL used to be copy-pasted in
+# both database.py and tictactoe.py.
+_TTT_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS ttt_lobbies (
+        game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
+        player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
+        player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
+        current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'WAITING_FOR_PLAYER',
+        created_at TEXT, updated_at TEXT, expires_at TEXT)""",
+    "CREATE INDEX IF NOT EXISTS idx_ttt_lobby_chat ON ttt_lobbies(chat_id, status)",
+    """CREATE TABLE IF NOT EXISTS ttt_games (
+        game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
+        player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
+        player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
+        current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'ACTIVE',
+        winner TEXT, created_at TEXT, updated_at TEXT)""",
+    "CREATE INDEX IF NOT EXISTS idx_ttt_game_chat ON ttt_games(chat_id, status)",
+    """CREATE TABLE IF NOT EXISTS ttt_scores (
+        chat_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        games_played INTEGER DEFAULT 0, wins INTEGER DEFAULT 0,
+        losses INTEGER DEFAULT 0, draws INTEGER DEFAULT 0,
+        total_points INTEGER DEFAULT 0, consecutive_wins INTEGER DEFAULT 0,
+        PRIMARY KEY (chat_id, user_id))""",
+    "CREATE INDEX IF NOT EXISTS idx_ttt_score_chat ON ttt_scores(chat_id, total_points DESC)",
+]
+
+
+def _create_ttt_tables(c):
+    """Execute the tic-tac-toe DDL on cursor `c` (caller commits)."""
+    for stmt in _TTT_SCHEMA:
+        c.execute(stmt)
+
+
+class _OperationLock:
+    """Re-entrant lock that returns the calling thread's pooled DB connection
+    to the pool when the outermost ``with self.lock:`` block exits.
+
+    Previously ``conn`` was checked out per thread and *never* returned, so
+    every thread that ever touched the DB (dashboard threadpool workers,
+    short-lived sync-job threads, telebot handler threads) permanently pinned
+    one of the 12 pooled connections — after 12 such threads the pool was
+    exhausted even though no query was running. Releasing at outermost-lock
+    exit gives borrow-per-operation semantics without rewriting the ~95
+    ``with self.lock:`` methods: nested acquisitions (a DB method calling
+    another DB method) keep the same connection and transaction throughout.
+    """
+
+    def __init__(self, on_outermost_exit=None):
+        self._lock = threading.RLock()
+        self._local = threading.local()
+        self._on_outermost_exit = on_outermost_exit
+
+    def acquire(self, blocking=True, timeout=-1):
+        acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            self._local.depth = getattr(self._local, "depth", 0) + 1
+        return acquired
+
+    def release(self):
+        depth = getattr(self._local, "depth", 0)
+        if depth > 1:
+            self._local.depth = depth - 1
+            self._lock.release()
+            return
+        self._local.depth = 0
+        try:
+            if self._on_outermost_exit is not None:
+                self._on_outermost_exit()
+        finally:
+            self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+    def locked(self):
+        return self._lock.locked()
+
+    def _is_owned(self):
+        return self._lock._is_owned()
 
 
 class Database:
-    """PostgreSQL-backed database with a lazy per-thread connection pool."""
+    """PostgreSQL-backed database with a lazy, borrow-per-operation pool.
 
+    Connections are checked out of the pool for the duration of one locked
+    operation (see `_OperationLock`) and returned afterwards, instead of
+    being pinned to a thread for the process lifetime. Threads that bypass
+    `self.lock` (tictactoe) still get a per-thread checkout, but entries
+    belonging to dead threads are pruned and returned on the next borrow.
+    """
+
+    # How long `_check_conn` trusts the last successful SELECT 1 before
+    # re-verifying. The old behaviour borrowed a connection and ran SELECT 1
+    # on *every* DB call, under the global lock.
+    _CONN_CHECK_INTERVAL = 30.0
 
     @contextlib.contextmanager
     def _read_guard(self):
-        """Run a read-path block and guarantee the per-thread pooled connection
-        is returned with NO open transaction left behind, so DDL (e.g. the
+        """Run a read-path block and guarantee no per-thread connection is
+        left holding an open transaction afterwards, so DDL (e.g. the
         idempotent migration) and other connections never block on a stale
-        read lock."""
+        read lock. Rolls back and returns the connection only if this thread
+        actually borrowed one — blindly touching `self.conn` here (the old
+        behaviour) borrowed a fresh connection just to roll it back."""
         try:
             yield
         finally:
-            try:
-                self.conn.rollback()
-            except Exception:
-                pass
+            self._rollback_and_release_local()
 
     def __init__(self, db_path=None):
         # db_path is accepted for backward compatibility and ignored —
         # PostgreSQL is the only database; SQLite files are never created.
-        self.lock = threading.RLock()
-        self._pool = None
         self._local = threading.local()
-        if self._connect():
+        self._pool = None
+        self._pool_lock = threading.Lock()
+        self._checked_out = {}            # thread ident -> _Conn
+        self._checked_out_lock = threading.Lock()
+        self._last_conn_check = 0.0
+        self.lock = _OperationLock(on_outermost_exit=self._release_local_conn)
+        self._last_log_prune = 0.0
+        # Lazy: do NOT connect/migrate here. `from database import db` used to
+        # open a pool (and run DDL) at import time, so importing a handler
+        # module in a test/script blocked on the network (15s timeout) and
+        # could crash on a bad DATABASE_URL. The first real operation
+        # (_check_conn / conn) runs _ensure_initialized() instead.
+        self._initialized = False
+        self._init_lock = threading.Lock()
+        # No SQLite fallback — this database is PostgreSQL-only.
+
+    def _ensure_initialized(self) -> bool:
+        """Connect + migrate on first use (exactly once per process).
+
+        Returns True when the pool is usable. On connect failure the flag
+        stays False so the next operation retries — matching the previous
+        _check_conn() reconnect behaviour. Migration failure is logged and
+        does not block serving (it is also retried opportunistically).
+        """
+        if getattr(self, "_initialized", False):
+            return True
+        lock = self.__dict__.setdefault("_init_lock", threading.Lock())
+        with lock:
+            if self.__dict__.get("_initialized"):
+                return True
+            if not self._connect():
+                return False
             try:
                 self._migrate()
             except Exception as e:
-                print(f"❌ Database migration failed: {e}")
-        # No SQLite fallback — this database is PostgreSQL-only.
+                logger.error(f"❌ Database migration failed: {e}", exc_info=True)
+            self._initialized = True
+            return True
+
+    def init_ttt_tables(self):
+        """Create the tic-tac-toe tables if missing (idempotent).
+
+        Entry point for tictactoe.init_db() at startup; schema
+        migration itself uses _create_ttt_tables() directly. Raises
+        RuntimeError when the pool is unavailable so the caller can
+        log the failure.
+        """
+        if not self._ensure_initialized():
+            raise RuntimeError("database pool unavailable")
+        with self.lock:
+            c = self.conn.cursor()
+            _create_ttt_tables(c)
+            self.conn.commit()
 
     # ----------------------------------------------------------
     # Pool lifecycle
     # ----------------------------------------------------------
     def _ensure_pool(self):
+        if self._pool is not None:
+            return self._pool
         if not _PG_AVAILABLE:
             raise RuntimeError("psycopg2 is not installed. Install psycopg2-binary.")
         if not DATABASE_URL:
@@ -176,24 +305,116 @@ class Database:
                 "set DATABASE_URL in the environment or in .env (e.g. "
                 "postgresql://user:password@host:5432/database)."
             )
-        if self._pool is None:
-            self._pool = ThreadedConnectionPool(
-                2, 12,
-                DATABASE_URL,
-                connect_timeout=15,
-            )
-        return self._pool
+        with self._pool_lock:
+            if self._pool is None:
+                self._pool = ThreadedConnectionPool(
+                    2, 12,
+                    DATABASE_URL,
+                    connect_timeout=15,
+                )
+            return self._pool
+
+    def _borrow_conn(self, pool, timeout=15.0):
+        """Borrow a raw connection, waiting briefly if the pool is momentarily
+        exhausted (connections are returned at every operation end, so this
+        is a transient state). Dead threads' checkouts are pruned first."""
+        deadline = _time.time() + timeout
+        while True:
+            try:
+                return pool.getconn()
+            except Exception as e:
+                if "exhaust" not in str(e).lower() or _time.time() >= deadline:
+                    raise
+                self._prune_dead_connections()
+                _time.sleep(0.05)
+
+    def _prune_dead_connections(self):
+        """Return pooled connections whose owning thread has exited.
+
+        Short-lived threads (sync jobs, telebot handler threads) that borrowed
+        outside `self.lock` (tictactoe) would otherwise leak their connection
+        forever: `threading.local()` entries die with the thread, but the
+        raw pooled connection does not come back on its own."""
+        current = threading.get_ident()
+        alive = {t.ident for t in threading.enumerate() if t.is_alive()}
+        with self._checked_out_lock:
+            stale = [ident for ident in self._checked_out
+                     if ident != current and ident not in alive]
+            stale_conns = [self._checked_out.pop(ident) for ident in stale]
+        pool = self._pool
+        for conn in stale_conns:
+            try:
+                conn.raw.rollback()
+            except Exception:
+                pass
+            try:
+                if pool is not None:
+                    pool.putconn(conn.raw)
+                else:
+                    conn.raw.close()
+            except Exception:
+                try:
+                    conn.raw.close()
+                except Exception:
+                    pass
+
+    def _local_conn_if_any(self):
+        with self._checked_out_lock:
+            return self._checked_out.get(threading.get_ident())
+
+    def _release_local_conn(self, ident=None):
+        """Return this thread's checked-out connection (if any) to the pool."""
+        ident = threading.get_ident() if ident is None else ident
+        with self._checked_out_lock:
+            conn = self._checked_out.pop(ident, None)
+        if conn is None:
+            return
+        if ident == threading.get_ident():
+            try:
+                self._local.conn = None
+            except Exception:
+                pass
+        try:
+            conn.raw.rollback()
+        except Exception:
+            pass
+        try:
+            if self._pool is not None:
+                self._pool.putconn(conn.raw)
+            else:
+                conn.raw.close()
+        except Exception:
+            try:
+                conn.raw.close()
+            except Exception:
+                pass
+
+    # Public alias used by tictactoe-style callers that manage their own
+    # transaction boundaries outside `self.lock`.
+    def release_conn(self):
+        self._release_local_conn()
+
+    def _rollback_and_release_local(self):
+        conn = self._local_conn_if_any()
+        if conn is None:
+            return
+        try:
+            conn.raw.rollback()
+        except Exception:
+            pass
+        self._release_local_conn()
 
     def _connect(self):
         try:
             pool = self._ensure_pool()
-            conn = pool.getconn()
+            conn = self._borrow_conn(pool)
             try:
                 conn.cursor().execute("SELECT 1")
                 conn.commit()
             finally:
                 pool.putconn(conn)
-            print("✅ PostgreSQL database connected successfully.")
+            self._last_conn_check = _time.time()
+            logger.info("✅ PostgreSQL database connected successfully.")
             return True
         except Exception as e:
             try:
@@ -202,69 +423,100 @@ class Database:
             except Exception:
                 pass
             self._pool = None
-            self._local = threading.local()
-            print(f"❌ PostgreSQL connection failed: {e}")
+            with self._checked_out_lock:
+                self._checked_out.clear()
+            self._last_conn_check = 0.0
+            logger.error(f"❌ PostgreSQL connection failed: {e}", exc_info=True)
             return False
 
     def _check_conn(self):
+        # Fast path: pool exists and was verified moments ago. Real query
+        # errors still surface inside each method's own try/except.
+        if self._pool is not None and \
+                (_time.time() - self._last_conn_check) < self._CONN_CHECK_INTERVAL:
+            return True
+        if not getattr(self, "_initialized", False):
+            return self._ensure_initialized()
         with self.lock:
+            if self._pool is not None and \
+                    (_time.time() - self._last_conn_check) < self._CONN_CHECK_INTERVAL:
+                return True
             if self._pool is None:
-                if not self._connect():
-                    return False
+                return self._connect()
             try:
-                conn = self._pool.getconn()
+                self._prune_dead_connections()
+                conn = self._borrow_conn(self._pool, timeout=5.0)
                 try:
                     conn.cursor().execute("SELECT 1")
                     conn.rollback()
-                    return True
                 finally:
                     self._pool.putconn(conn)
+                self._last_conn_check = _time.time()
+                return True
             except Exception:
                 try:
                     self._pool.closeall()
                 except Exception:
                     pass
                 self._pool = None
-                self._local = threading.local()
+                with self._checked_out_lock:
+                    self._checked_out.clear()
+                self._last_conn_check = 0.0
                 return self._connect()
 
     @property
     def conn(self):
-        """Per-thread checked-out connection (non-autocommit; explicit
-        commit()/rollback() calls in every public method keep each statement
-        atomic). Tictactoe's begin_atomic() pattern is still fully supported.
+        """This thread's checked-out connection for the current operation
+        (non-autocommit; explicit commit()/rollback() calls in every public
+        method keep each statement atomic). Returned to the pool when the
+        outermost `with self.lock:` block exits — see `_OperationLock`.
+        Tictactoe's begin_atomic() pattern is still fully supported (it
+        borrows outside the lock and is pruned when its thread exits).
         """
+        if not getattr(self, "_initialized", False) and self._pool is None:
+            self._ensure_initialized()
         pool = self._ensure_pool()
-        conn = getattr(self._local, 'conn', None)
-        if conn is None or conn.raw is None:
-            conn = _Conn(pool.getconn())
-            conn.raw.autocommit = False
-            self._local.conn = conn
+        ident = threading.get_ident()
+        with self._checked_out_lock:
+            conn = self._checked_out.get(ident)
+        if conn is not None and conn.raw is not None and not getattr(conn.raw, "closed", 0):
+            return conn
+        self._prune_dead_connections()
+        raw = self._borrow_conn(pool)
+        raw.autocommit = False
+        conn = _Conn(raw)
+        with self._checked_out_lock:
+            # Another thread may have borrowed for this ident in the meantime
+            # only if the ident was reused; prefer the existing checkout.
+            existing = self._checked_out.get(ident)
+            if existing is not None:
+                try:
+                    pool.putconn(raw)
+                except Exception:
+                    pass
+                return existing
+            self._checked_out[ident] = conn
+        self._local.conn = conn
         return conn
 
     def close(self):
         """Return this thread's checked-out connection to the pool."""
-        conn = getattr(self._local, 'conn', None)
-        if conn is not None:
-            try:
-                conn.raw.rollback()
-            except Exception:
-                pass
-            try:
-                self._pool.putconn(conn.raw)
-            except Exception:
-                try:
-                    conn.raw.close()
-                except Exception:
-                    pass
-            self._local.conn = None
+        self._release_local_conn()
 
     def close_all(self):
         """Release every pooled connection (called at shutdown)."""
-        self.close()
+        self._release_local_conn()
+        with self._checked_out_lock:
+            remaining = list(self._checked_out.values())
+            self._checked_out.clear()
+        for conn in remaining:
+            try:
+                conn.raw.close()
+            except Exception:
+                pass
         pool = self._pool
         self._pool = None
-        self._local = threading.local()
+        self._last_conn_check = 0.0
         if pool is not None:
             try:
                 pool.closeall()
@@ -286,9 +538,9 @@ class Database:
                 c = self.conn.cursor()
                 self._migrate_schema(c)
                 self.conn.commit()
-                print("✅ PostgreSQL migration check complete.")
+                logger.info("✅ PostgreSQL migration check complete.")
             except Exception as e:
-                print(f"❌ PostgreSQL migration failed: {e}")
+                logger.error(f"❌ PostgreSQL migration failed: {e}", exc_info=True)
                 try:
                     self.conn.rollback()
                 except Exception:
@@ -620,19 +872,6 @@ class Database:
         c.execute("CREATE INDEX IF NOT EXISTS idx_infraction_chat_user ON infraction_history(chat_id, user_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_infraction_issued_at ON infraction_history(issued_at DESC)")
 
-        # ── SCHEDULED MESSAGES ──
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS scheduled_messages (
-                id BIGSERIAL PRIMARY KEY, chat_id TEXT NOT NULL, message TEXT NOT NULL,
-                scheduled_at TIMESTAMP NOT NULL, message_type TEXT DEFAULT 'text',
-                file_id TEXT, status TEXT DEFAULT 'pending',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(chat_id, scheduled_at)
-            )
-        """)
-        c.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_messages_chat_id ON scheduled_messages(chat_id)")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_messages_scheduled_at ON scheduled_messages(scheduled_at)")
-
         # ── USER STATS ──
         c.execute("""
             CREATE TABLE IF NOT EXISTS user_stats (
@@ -644,28 +883,7 @@ class Database:
         """)
         c.execute("CREATE INDEX IF NOT EXISTS idx_user_stats_user_id ON user_stats(user_id)")
 
-        # ── TIC TAC TOE ──
-        c.execute("""CREATE TABLE IF NOT EXISTS ttt_lobbies (
-            game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
-            player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
-            player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
-            current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'WAITING_FOR_PLAYER',
-            created_at TEXT, updated_at TEXT, expires_at TEXT)""")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_ttt_lobby_chat ON ttt_lobbies(chat_id, status)")
-        c.execute("""CREATE TABLE IF NOT EXISTS ttt_games (
-            game_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER,
-            player1_id TEXT NOT NULL, player1_name TEXT NOT NULL,
-            player2_id TEXT, player2_name TEXT, board TEXT DEFAULT '.........',
-            current_turn TEXT DEFAULT 'X', status TEXT DEFAULT 'ACTIVE',
-            winner TEXT, created_at TEXT, updated_at TEXT)""")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_ttt_game_chat ON ttt_games(chat_id, status)")
-        c.execute("""CREATE TABLE IF NOT EXISTS ttt_scores (
-            chat_id TEXT NOT NULL, user_id TEXT NOT NULL,
-            games_played INTEGER DEFAULT 0, wins INTEGER DEFAULT 0,
-            losses INTEGER DEFAULT 0, draws INTEGER DEFAULT 0,
-            total_points INTEGER DEFAULT 0, consecutive_wins INTEGER DEFAULT 0,
-            PRIMARY KEY (chat_id, user_id))""")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_ttt_score_chat ON ttt_scores(chat_id, total_points DESC)")
+        _create_ttt_tables(c)
 
         # ── WARNING SYSTEM ──
         c.execute("""
@@ -739,10 +957,10 @@ class Database:
                     if env_running and env_running.lower() in ("1", "true", "yes") and not conf.get("is_running"): conf["is_running"] = True
                     if env_support and not conf.get("support_channel", "").strip(): conf["support_channel"] = env_support.replace("@", "")
 
-                    _config_cache.set("config", conf)
+                    _config_cache["config"] = conf
                     return conf
                 except Exception as e:
-                    print(f"Error in get_config: {e}")
+                    logger.error(f"Error in get_config: {e}", exc_info=True)
                     return {}
 
     def update_config(self, key, value):
@@ -756,9 +974,9 @@ class Database:
                     (key, json.dumps(value))
                 )
                 self.conn.commit()
-                _config_cache.invalidate("config")
+                _config_cache.pop("config", None)
             except Exception as e:
-                print(f"Error in update_config: {e}")
+                logger.error(f"Error in update_config: {e}", exc_info=True)
 
     def ensure_group(self, chat_id, name=None):
         if not self._check_conn():
@@ -778,7 +996,7 @@ class Database:
                     )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in ensure_group: {e}")
+                logger.error(f"Error in ensure_group: {e}", exc_info=True)
 
     def get_group(self, chat_id):
         with self._read_guard():
@@ -806,10 +1024,10 @@ class Database:
                     c.execute("SELECT word FROM bad_words WHERE chat_id=%s", (str_id,))
                     group["bad_words"] = [r['word'] for r in c.fetchall()]
 
-                    _group_cache.set(f"group:{str_id}", group)
+                    _group_cache[f"group:{str_id}"] = group
                     return group
                 except Exception as e:
-                    print(f"Error in get_group: {e}")
+                    logger.error(f"Error in get_group: {e}", exc_info=True)
                     return {}
 
     def update_group_setting(self, chat_id, key, value):
@@ -854,16 +1072,16 @@ class Database:
                                         c.execute(f"ALTER TABLE groups ADD COLUMN {key} INTEGER DEFAULT 0")
                                     self.conn.commit()
                                     c.execute(f"UPDATE groups SET {key}=%s WHERE chat_id=%s", (value, str_id))
-                                    print(f"Auto-migrated column {key} and updated")
+                                    logger.info(f"Auto-migrated column {key} and updated")
                                 except Exception as e2:
-                                    print(f"Auto-migrate failed for {key}: {e2} / original: {upd_e}")
+                                    logger.info(f"Auto-migrate failed for {key}: {e2} / original: {upd_e}")
                                     raise
                             else:
                                 raise
                 self.conn.commit()
-                _group_cache.invalidate(f"group:{str_id}")
+                _group_cache.pop(f"group:{str_id}", None)
             except Exception as e:
-                print(f"Error in update_group_setting: {e}")
+                logger.error(f"Error in update_group_setting: {e}", exc_info=True)
 
 
     # â”€â”€ CAPTCHA MANAGEMENT â”€â”€
@@ -872,13 +1090,17 @@ class Database:
         with self.lock:
             try:
                 c = self.conn.cursor()
+                # App-side UTC string (not DB CURRENT_TIMESTAMP): the
+                # scheduler compares join_time against datetime.now(timezone.utc),
+                # so the stored value must be UTC regardless of DB session TZ.
+                join_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 c.execute(
-                    "INSERT INTO pending_captchas (chat_id, user_id, captcha_type, correct_answer, join_time) VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP) ON CONFLICT(chat_id, user_id) DO UPDATE SET captcha_type=excluded.captcha_type, correct_answer=excluded.correct_answer, join_time=excluded.join_time",
-                    (str(chat_id), str(user_id), captcha_type, str(correct_answer))
+                    "INSERT INTO pending_captchas (chat_id, user_id, captcha_type, correct_answer, join_time) VALUES (%s, %s, %s, %s, %s) ON CONFLICT(chat_id, user_id) DO UPDATE SET captcha_type=excluded.captcha_type, correct_answer=excluded.correct_answer, join_time=excluded.join_time",
+                    (str(chat_id), str(user_id), captcha_type, str(correct_answer), join_time)
                 )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error add_pending_captcha: {e}")
+                logger.error(f"Error add_pending_captcha: {e}", exc_info=True)
 
     def get_pending_captcha(self, chat_id, user_id):
         with self._read_guard():
@@ -890,7 +1112,7 @@ class Database:
                     row = c.fetchone()
                     return dict(row) if row else None
                 except Exception as e:
-                    print(f"Error get_pending_captcha: {e}")
+                    logger.error(f"Error get_pending_captcha: {e}", exc_info=True)
                     return None
 
     def remove_pending_captcha(self, chat_id, user_id):
@@ -901,7 +1123,7 @@ class Database:
                 c.execute("DELETE FROM pending_captchas WHERE chat_id=%s AND user_id=%s", (str(chat_id), str(user_id)))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error remove_pending_captcha: {e}")
+                logger.error(f"Error remove_pending_captcha: {e}", exc_info=True)
 
     def get_all_pending_captchas(self):
         with self._read_guard():
@@ -912,7 +1134,7 @@ class Database:
                     c.execute("SELECT * FROM pending_captchas")
                     return [dict(row) for row in c.fetchall()]
                 except Exception as e:
-                    print(f"Error get_all_pending_captchas: {e}")
+                    logger.error(f"Error get_all_pending_captchas: {e}", exc_info=True)
                     return []
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -942,7 +1164,7 @@ class Database:
                 )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in approve_user: {e}")
+                logger.error(f"Error in approve_user: {e}", exc_info=True)
 
     def disapprove_user(self, chat_id, user_id):
         if not self._check_conn():
@@ -953,7 +1175,7 @@ class Database:
                 c.execute("DELETE FROM approved_users WHERE chat_id=%s AND user_id=%s", (str(chat_id), str(user_id)))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in disapprove_user: {e}")
+                logger.error(f"Error in disapprove_user: {e}", exc_info=True)
 
     def get_approved_users(self, chat_id):
         with self._read_guard():
@@ -981,7 +1203,7 @@ class Database:
                 self.conn.commit()
                 return True
             except Exception as e:
-                print(f"Error in add_filter: {e}")
+                logger.error(f"Error in add_filter: {e}", exc_info=True)
                 try:
                     self.conn.rollback()
                 except Exception:
@@ -998,7 +1220,7 @@ class Database:
                 c.execute("DELETE FROM filters WHERE chat_id=%s AND trigger=%s", (str_id, trigger.lower()))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in remove_filter: {e}")
+                logger.error(f"Error in remove_filter: {e}", exc_info=True)
 
     def get_user_info(self, user_id):
         with self._read_guard():
@@ -1089,12 +1311,15 @@ class Database:
                     )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in ensure_user (user_id={str_id}): {e}")
+                logger.error(f"Error in ensure_user (user_id={str_id}): {e}", exc_info=True)
 
     def add_message_count(self, chat_id):
         if not self._check_conn():
             return
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # UTC-naive string, matching ensure_user and the mute/ban expiry
+        # convention (all app-written timestamps are UTC; DB CURRENT_TIMESTAMP
+        # defaults remain session-TZ but are only ever compared to app UTC).
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         with self.lock:
             try:
                 c = self.conn.cursor()
@@ -1330,8 +1555,6 @@ class Database:
                     base['total_mutes'] = c.fetchone()['cm']
                     c.execute("SELECT COUNT(*) as cb FROM user_bans WHERE is_active=1")
                     base['total_bans'] = c.fetchone()['cb']
-                    c.execute("SELECT COUNT(*) as cs FROM scheduled_messages WHERE status='pending'")
-                    base['total_scheduled'] = c.fetchone()['cs']
                     return base
                 except Exception:
                     return base
@@ -1413,16 +1636,28 @@ class Database:
                         return {}
 
     def search_items(self, query):
+        q_raw = str(query or "")
+        if not q_raw.strip():
+            return {}, {}
+        # Escape LIKE wildcards so %, _ and \ in user input match literally
+        # (an unescaped "%" previously matched every row). Result capped.
+        esc = q_raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        q = f"%{esc}%"
         with self._read_guard():
             if not self._check_conn():
                 return {}, {}
             with self.lock:
                 try:
                     c = self.conn.cursor()
-                    q = f"%{query}%"
-                    c.execute("SELECT * FROM users WHERE user_id LIKE %s OR name LIKE %s OR username LIKE %s", (q, q, q))
+                    c.execute(
+                        "SELECT * FROM users WHERE user_id LIKE %s ESCAPE '\\' "
+                        "OR name LIKE %s ESCAPE '\\' OR username LIKE %s ESCAPE '\\' LIMIT 200",
+                        (q, q, q))
                     users = {row['user_id']: dict(row) for row in c.fetchall()}
-                    c.execute("SELECT * FROM groups WHERE chat_id LIKE %s OR name LIKE %s", (q, q))
+                    c.execute(
+                        "SELECT * FROM groups WHERE chat_id LIKE %s ESCAPE '\\' "
+                        "OR name LIKE %s ESCAPE '\\' LIMIT 200",
+                        (q, q))
                     groups = {row['chat_id']: dict(row) for row in c.fetchall()}
                     return users, groups
                 except Exception:
@@ -1458,7 +1693,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error saving chat message: {e}")
+                logger.error(f"Error saving chat message: {e}", exc_info=True)
                 return False
 
     def prune_chat_messages(self, retention_days):
@@ -1506,7 +1741,7 @@ class Database:
                     )
                     return [dict(row) for row in c.fetchall()]
                 except Exception as e:
-                    print(f"Error listing message conversations: {e}")
+                    logger.error(f"Error listing message conversations: {e}", exc_info=True)
                     return []
 
     def get_chat_messages(self, chat_id, before_id=None, limit=200, search=None):
@@ -1542,11 +1777,16 @@ class Database:
                     rows.reverse()
                     return rows, has_more
                 except Exception as e:
-                    print(f"Error loading chat messages: {e}")
+                    logger.error(f"Error loading chat messages: {e}", exc_info=True)
                     return [], False
 
-    def iter_chat_messages_for_export(self, chat_id, max_rows=200000):
-        """All messages of one chat, oldest first (used by TXT/JSON/CSV export)."""
+    def export_messages_batch(self, chat_id, after_id=0, limit=1000):
+        """One page of a chat's messages (id > after_id, oldest first).
+
+        Used by streaming exports: short lock hold per batch, and never a
+        fetchall of the whole chat (the previous implementation materialized
+        up to 200k rows — plus every formatted copy — in memory).
+        """
         with self._read_guard():
             if not self._check_conn():
                 return []
@@ -1554,13 +1794,67 @@ class Database:
                 try:
                     c = self.conn.cursor()
                     c.execute(
-                        "SELECT * FROM chat_messages WHERE chat_id = %s ORDER BY id ASC LIMIT %s",
-                        (str(chat_id), int(max_rows)),
+                        "SELECT * FROM chat_messages WHERE chat_id = %s AND id > %s "
+                        "ORDER BY id ASC LIMIT %s",
+                        (str(chat_id), int(after_id), int(limit)),
                     )
                     return [dict(r) for r in c.fetchall()]
                 except Exception as e:
-                    print(f"Error exporting chat messages: {e}")
+                    logger.error(f"Error exporting chat messages: {e}", exc_info=True)
                     return []
+
+    def iter_chat_messages_for_export(self, chat_id, max_rows=200000):
+        """Yield a chat's messages oldest-first in batches of 1000.
+
+        The global DB lock is taken per batch (inside export_messages_batch),
+        never across yields, so HTTP streaming cannot stall other queries.
+        Suitable for Starlette's StreamingResponse sync-iterator support
+        (each step runs in a threadpool thread).
+        """
+        after_id = 0
+        remaining = int(max_rows)
+        while remaining > 0:
+            want = min(1000, remaining)
+            batch = self.export_messages_batch(chat_id, after_id, want)
+            if not batch:
+                return
+            yield from batch
+            after_id = int(batch[-1]["id"])
+            remaining -= len(batch)
+            if len(batch) < want:
+                return
+
+    def count_chat_messages(self, chat_id):
+        """Total stored messages for a chat (export headers / progress)."""
+        with self._read_guard():
+            if not self._check_conn():
+                return 0
+            with self.lock:
+                try:
+                    c = self.conn.cursor()
+                    c.execute("SELECT COUNT(*) AS n FROM chat_messages WHERE chat_id = %s",
+                              (str(chat_id),))
+                    row = c.fetchone()
+                    return int(row["n"]) if row else 0
+                except Exception:
+                    return 0
+
+    def get_chat_title(self, chat_id):
+        """Most recently stored title for a chat (export filename/header)."""
+        with self._read_guard():
+            if not self._check_conn():
+                return ""
+            with self.lock:
+                try:
+                    c = self.conn.cursor()
+                    c.execute(
+                        "SELECT chat_title FROM chat_messages WHERE chat_id = %s "
+                        "ORDER BY id DESC LIMIT 1",
+                        (str(chat_id),))
+                    row = c.fetchone()
+                    return (row["chat_title"] or "") if row else ""
+                except Exception:
+                    return ""
 
     def get_warnings_leaderboard(self, limit=10):
         with self._read_guard():
@@ -1699,7 +1993,7 @@ class Database:
                 dur_str = f"{duration_seconds}s" if duration_seconds else "permanent"
                 self.log_event(f"🔇 Mute: {str_user} in {str_chat} for {dur_str} by {muted_by}")
             except Exception as e:
-                print(f"Error in mute_user: {e}")
+                logger.error(f"Error in mute_user: {e}", exc_info=True)
 
     def unmute_user(self, chat_id, user_id):
         """Manually unmute user"""
@@ -1713,7 +2007,7 @@ class Database:
                 c.execute("DELETE FROM user_mutes WHERE chat_id=%s AND user_id=%s", (str_chat, str_user))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in unmute_user: {e}")
+                logger.error(f"Error in unmute_user: {e}", exc_info=True)
 
     def is_user_muted(self, chat_id, user_id):
         with self._read_guard():
@@ -1767,7 +2061,7 @@ class Database:
                 dur_str = f"{duration_seconds}s" if duration_seconds else "permanent"
                 self.log_event(f"🚫 Ban: {str_user} in {str_chat} ({dur_str}) by {banned_by}")
             except Exception as e:
-                print(f"Error in ban_user: {e}")
+                logger.error(f"Error in ban_user: {e}", exc_info=True)
 
     def unban_user(self, chat_id, user_id):
         """Manually unban user"""
@@ -1781,7 +2075,7 @@ class Database:
                 c.execute("DELETE FROM user_bans WHERE chat_id=%s AND user_id=%s", (str_chat, str_user))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in unban_user: {e}")
+                logger.error(f"Error in unban_user: {e}", exc_info=True)
 
     def is_user_banned(self, chat_id, user_id):
         with self._read_guard():
@@ -1862,7 +2156,7 @@ class Database:
                     """, (now_str,))
                     return [dict(r) for r in c.fetchall()]
                 except Exception as e:
-                    print(f"Error in get_all_active_mutes: {e}")
+                    logger.error(f"Error in get_all_active_mutes: {e}", exc_info=True)
                     return []
 
     def get_all_active_bans(self):
@@ -1884,7 +2178,7 @@ class Database:
                     """, (now_str,))
                     return [dict(r) for r in c.fetchall()]
                 except Exception as e:
-                    print(f"Error in get_all_active_bans: {e}")
+                    logger.error(f"Error in get_all_active_bans: {e}", exc_info=True)
                     return []
 
     def log_infraction(self, chat_id, user_id, action_type, duration_seconds=None, reason=None, issued_by=None):
@@ -1903,7 +2197,7 @@ class Database:
                 )
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in log_infraction: {e}")
+                logger.error(f"Error in log_infraction: {e}", exc_info=True)
 
     def get_user_infractions(self, chat_id, user_id, limit=10):
         with self._read_guard():
@@ -1926,48 +2220,6 @@ class Database:
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # SCHEDULED MESSAGES SYSTEM
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    def add_scheduled_message(self, chat_id, message, scheduled_at, message_type="text", file_id=None):
-        """Add a scheduled message to the database"""
-        if not self._check_conn():
-            return
-        str_chat = str(chat_id)
-        with self.lock:
-            try:
-                c = self.conn.cursor()
-                c.execute(
-                    """INSERT INTO scheduled_messages (chat_id, message, scheduled_at, message_type, file_id, status)
-                       VALUES (%s, %s, %s, %s, %s, 'pending')""",
-                    (str_chat, message, scheduled_at, message_type, file_id)
-                )
-                self.conn.commit()
-            except Exception as e:
-                print(f"Error in add_scheduled_message: {e}")
-
-    def get_pending_scheduled_messages(self):
-        with self._read_guard():
-            """Get all pending scheduled messages that are due"""
-            if not self._check_conn():
-                return []
-            with self.lock:
-                try:
-                    c = self.conn.cursor()
-                    c.execute("SELECT * FROM scheduled_messages WHERE status='pending' AND scheduled_at <= NOW() ORDER BY scheduled_at ASC")
-                    return [dict(r) for r in c.fetchall()]
-                except Exception:
-                    return []
-
-    def update_scheduled_message_status(self, message_id, status):
-        """Update the status of a scheduled message"""
-        if not self._check_conn():
-            return
-        with self.lock:
-            try:
-                c = self.conn.cursor()
-                c.execute("UPDATE scheduled_messages SET status=%s WHERE id=%s", (status, message_id))
-                self.conn.commit()
-            except Exception as e:
-                print(f"Error in update_scheduled_message_status: {e}")
-
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # LOG SYSTEM
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1979,8 +2231,29 @@ class Database:
                 c = self.conn.cursor()
                 c.execute("INSERT INTO logs (event) VALUES (%s)", (str(event),))
                 self.conn.commit()
+                self._maybe_prune_logs(c)
             except Exception as e:
-                print(f"Error in log_event: {e}")
+                logger.error(f"Error in log_event: {e}", exc_info=True)
+
+    def _maybe_prune_logs(self, c):
+        """Daily retention sweep for the dashboard event log (under self.lock).
+
+        The logs table is append-only by design (audit trail the dashboard
+        reads newest-first), which previously grew without bound. Mirrors
+        the message-log retention: LOG_RETENTION_DAYS (default 30; 0 = keep
+        forever). At most one sweep per process per day, piggybacked on
+        log_event so no extra thread/timer is needed.
+        """
+        now = _time.time()
+        if now - getattr(self, "_last_log_prune", 0.0) < 86400:
+            return
+        self._last_log_prune = now
+        days = env_int("LOG_RETENTION_DAYS", 30)
+        if days <= 0:
+            return
+        c.execute("DELETE FROM logs WHERE timestamp < now() - make_interval(days => %s)",
+                  (int(days),))
+        self.conn.commit()
 
     def get_recent_logs(self, limit=50):
         with self._read_guard():
@@ -2003,7 +2276,7 @@ class Database:
                 c.execute("DELETE FROM logs")
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in clear_logs: {e}")
+                logger.error(f"Error in clear_logs: {e}", exc_info=True)
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # TRACKING SYSTEM CONFIG
@@ -2019,7 +2292,7 @@ class Database:
             "tracked_users": config.get("tracked_users", []),
             "tracked_groups": config.get("tracked_groups", [])
         }
-        _config_cache.set("tracking_config", tracking)
+        _config_cache["tracking_config"] = tracking
         return tracking
         
     def add_tracked_user(self, user_id):
@@ -2027,32 +2300,32 @@ class Database:
         if str(user_id) not in tracking["tracked_users"]:
             tracking["tracked_users"].append(str(user_id))
             self.update_config("tracked_users", tracking["tracked_users"])
-            _config_cache.invalidate("tracking_config")
+            _config_cache.pop("tracking_config", None)
             
     def remove_tracked_user(self, user_id):
         tracking = self.get_tracking_config()
         if str(user_id) in tracking["tracked_users"]:
             tracking["tracked_users"].remove(str(user_id))
             self.update_config("tracked_users", tracking["tracked_users"])
-            _config_cache.invalidate("tracking_config")
+            _config_cache.pop("tracking_config", None)
             
     def add_tracked_group(self, group_id):
         tracking = self.get_tracking_config()
         if str(group_id) not in tracking["tracked_groups"]:
             tracking["tracked_groups"].append(str(group_id))
             self.update_config("tracked_groups", tracking["tracked_groups"])
-            _config_cache.invalidate("tracking_config")
+            _config_cache.pop("tracking_config", None)
             
     def remove_tracked_group(self, group_id):
         tracking = self.get_tracking_config()
         if str(group_id) in tracking["tracked_groups"]:
             tracking["tracked_groups"].remove(str(group_id))
             self.update_config("tracked_groups", tracking["tracked_groups"])
-            _config_cache.invalidate("tracking_config")
+            _config_cache.pop("tracking_config", None)
             
     def set_tracking_destination(self, dest_id):
         self.update_config("tracking_destination_group", str(dest_id))
-        _config_cache.invalidate("tracking_config")
+        _config_cache.pop("tracking_config", None)
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # USER STATS SYSTEM
@@ -2076,7 +2349,7 @@ class Database:
                 """, (str_id, messages_sent, links_shared, now, messages_sent, links_shared, now))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in update_user_stats: {e}")
+                logger.error(f"Error in update_user_stats: {e}", exc_info=True)
 
     def get_user_stats(self, user_id):
         with self._read_guard():
@@ -2113,18 +2386,11 @@ class Database:
                     """, (data.get('name'), data.get('username'), str_id))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in batch_update_users: {e}")
+                logger.error(f"Error in batch_update_users: {e}", exc_info=True)
 
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # UTILITY METHODS
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    def replace_database(self, backup_file):
-        """PostgreSQL is not file-based — replacing the database through a
-        backup-file copy is not supported. Restore via pg_dump/psql outside
-        this process instead."""
-        print("❌ replace_database is not supported on PostgreSQL — restore via pg_dump/psql outside this process.")
-        return False
-
     # CHAT ACTIVITY / RANKINGS SYSTEM
     # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     def track_chat_message(self, chat_id, user_id, display_name, username, today_str, week_start,
@@ -2216,7 +2482,7 @@ class Database:
 
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in track_chat_message: {e}")
+                logger.error(f"Error in track_chat_message: {e}", exc_info=True)
         return result
 
     def get_chat_rankings(self, chat_id, mode="overall", ref_key=None, limit=10, offset=0):
@@ -2266,7 +2532,7 @@ class Database:
                         """, (gid, limit, offset))
                     return [dict(r) for r in c.fetchall()]
                 except Exception as e:
-                    print(f"Error in get_chat_rankings: {e}")
+                    logger.error(f"Error in get_chat_rankings: {e}", exc_info=True)
                     return []
 
     def count_chat_rankings(self, chat_id, mode="overall", ref_key=None):
@@ -2287,7 +2553,7 @@ class Database:
                     row = c.fetchone()
                     return int(row["n"]) if row else 0
                 except Exception as e:
-                    print(f"Error in count_chat_rankings: {e}")
+                    logger.error(f"Error in count_chat_rankings: {e}", exc_info=True)
                     return 0
 
     def get_chat_total_messages(self, chat_id, mode="overall", ref_key=None):
@@ -2310,7 +2576,7 @@ class Database:
                     row = c.fetchone()
                     return int(row["n"]) if row else 0
                 except Exception as e:
-                    print(f"Error in get_chat_total_messages: {e}")
+                    logger.error(f"Error in get_chat_total_messages: {e}", exc_info=True)
                     return 0
 
     def get_user_chat_stats(self, chat_id, user_id, today_str, week_start):
@@ -2377,7 +2643,7 @@ class Database:
                         result["rank"] = (int(row["n"]) if row else 0) + 1
                     return result
                 except Exception as e:
-                    print(f"Error in get_user_chat_stats: {e}")
+                    logger.error(f"Error in get_user_chat_stats: {e}", exc_info=True)
                     return result
 
     def get_chat_group_stats(self, chat_id, today_str, week_start):
@@ -2434,7 +2700,7 @@ class Database:
                         }
                     return result
                 except Exception as e:
-                    print(f"Error in get_chat_group_stats: {e}")
+                    logger.error(f"Error in get_chat_group_stats: {e}", exc_info=True)
                     return result
 
     def reset_chat_user_stats(self, chat_id, user_id=None):
@@ -2460,7 +2726,7 @@ class Database:
                     c.execute("DELETE FROM chat_group_milestones WHERE group_id=%s", (gid,))
                 self.conn.commit()
             except Exception as e:
-                print(f"Error in reset_chat_user_stats: {e}")
+                logger.error(f"Error in reset_chat_user_stats: {e}", exc_info=True)
 
 # Initialize database instance
 
@@ -2498,13 +2764,13 @@ class Database:
                      bot_is_admin if bot_is_admin is not None else None)
                 )
                 self.conn.commit()
-                _group_cache.invalidate(f"group:{str_id}")
+                _group_cache.pop(f"group:{str_id}", None)
             except Exception as e:
                 try:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in register_group ({str_id}): {e}")
+                logger.error(f"Error in register_group ({str_id}): {e}", exc_info=True)
 
     def set_group_bot_admin(self, chat_id, is_admin):
         """Record whether the bot is an admin of a registered group."""
@@ -2519,13 +2785,13 @@ class Database:
                     (1 if is_admin else 0, str_id)
                 )
                 self.conn.commit()
-                _group_cache.invalidate(f"group:{str_id}")
+                _group_cache.pop(f"group:{str_id}", None)
             except Exception as e:
                 try:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in set_group_bot_admin ({str_id}): {e}")
+                logger.error(f"Error in set_group_bot_admin ({str_id}): {e}", exc_info=True)
 
     def get_group_registration(self, chat_id):
         with self._read_guard():
@@ -2602,7 +2868,7 @@ class Database:
                 is_bot=is_bot,
             )
         except Exception as e:
-            print(f"Error in register_member (ensure_user {str_user}): {e}")
+            logger.error(f"Error in register_member (ensure_user {str_user}): {e}", exc_info=True)
         with self.lock:
             try:
                 c = self.conn.cursor()
@@ -2626,7 +2892,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in register_member ({str_user} @ {str_chat}): {e}")
+                logger.error(f"Error in register_member ({str_user} @ {str_chat}): {e}", exc_info=True)
 
     def update_member_membership(self, chat_id, user_id, membership_status, name=None, username=None,
                                  first_name=None, last_name=None, is_bot=None):
@@ -2653,7 +2919,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in mark_group_members_left ({str_id}): {e}")
+                logger.error(f"Error in mark_group_members_left ({str_id}): {e}", exc_info=True)
 
     def count_group_members(self, chat_id, status=None):
         with self._read_guard():
@@ -2741,7 +3007,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in request_sync_job ({str_id}): {e}")
+                logger.error(f"Error in request_sync_job ({str_id}): {e}", exc_info=True)
                 return None
 
     def set_sync_job_status(self, job_id, status, error=None, members_synced=None,
@@ -2784,7 +3050,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in set_sync_job_status (job {job_id}): {e}")
+                logger.error(f"Error in set_sync_job_status (job {job_id}): {e}", exc_info=True)
 
     def get_sync_job(self, job_id):
         with self._read_guard():
@@ -2862,7 +3128,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in mark_stale_sync_jobs: {e}")
+                logger.error(f"Error in mark_stale_sync_jobs: {e}", exc_info=True)
                 return 0
 
     def heartbeat_sync_job(self, job_id):
@@ -2926,7 +3192,7 @@ class Database:
                         "recent_jobs": recent_jobs,
                     }
                 except Exception as e:
-                    print(f"Error in get_sync_stats: {e}")
+                    logger.error(f"Error in get_sync_stats: {e}", exc_info=True)
                     return {
                         "total_users": 0, "total_groups": 0, "total_memberships": 0,
                         "active_jobs": 0, "success_jobs": 0, "failed_jobs": 0,
@@ -2967,7 +3233,7 @@ class Database:
                     self.conn.rollback()
                 except Exception:
                     pass
-                print(f"Error in reconcile_group_users ({str_id}): {e}")
+                logger.error(f"Error in reconcile_group_users ({str_id}): {e}", exc_info=True)
                 return 0
 
 db = Database()

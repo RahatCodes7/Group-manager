@@ -12,12 +12,19 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def _registered_commands():
-    src = (ROOT / "bot_handlers.py").read_text(encoding="utf-8")
-    src += (ROOT / "chat_activity.py").read_text(encoding="utf-8")
+    """The real command registry: run both registrars against a FakeBot and
+    collect the commands they actually register (no source-pattern guessing)."""
+    try:
+        from tests.fake_telegram import FakeBot
+    except ImportError:
+        from fake_telegram import FakeBot
+    import bot_handlers
+    import chat_activity
     cmds = set()
-    for m in re.finditer(r"commands=\[([^\]]+)\]", src):
-        for c in re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)):
-            cmds.add(c.lower())
+    for register in (bot_handlers.register_handlers, chat_activity.register_chat_handlers):
+        bot = FakeBot()
+        register(bot)
+        cmds.update(bot.registered_commands())
     return cmds
 
 
@@ -42,10 +49,19 @@ class DocumentationConsistencyTests(unittest.TestCase):
     def test_new_env_vars_are_documented(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
-        for var in ("AUTH_REQUIRE_PASSWORD", "OWNER_ID", "ADMIN_SESSION_HOURS"):
+        for var in ("AUTH_REQUIRE_PASSWORD", "OWNER_ID", "ADMIN_SESSION_HOURS",
+                    "TRUSTED_PROXY_COUNT", "ADMIN_COOKIE_SECURE",
+                    "ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL", "LOG_RETENTION_DAYS"):
             with self.subTest(var=var):
                 self.assertIn(var, readme)
                 self.assertIn(var, env_example)
+
+    def test_license_file_present(self):
+        license_path = ROOT / "LICENSE"
+        self.assertTrue(license_path.exists(), "LICENSE file missing (Dockerfile declares MIT)")
+        text = license_path.read_text(encoding="utf-8")
+        self.assertIn("MIT License", text)
+        self.assertIn("Permission is hereby granted", text)
 
     def test_deploy_guide_has_security_checklist(self):
         guide = (ROOT / "DEPLOY_GUIDE.md").read_text(encoding="utf-8")

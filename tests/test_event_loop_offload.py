@@ -7,7 +7,6 @@ restart (sleep + up to a 15s join) — stalled the whole loop, including
 """
 import ast
 import inspect
-import threading
 import time
 import unittest
 
@@ -15,11 +14,44 @@ import app as appmod
 
 
 def _async_endpoints(tree):
-    return [n for n in tree.body
-            if isinstance(n, ast.AsyncFunctionDef)
-            and any(isinstance(d, ast.Call)
-                    and getattr(getattr(d.func, "value", None), "id", "") == "app"
-                    for d in n.decorator_list)]
+    """Async route handlers plus `lifespan` (not decorator-marked, but async)."""
+    out = []
+    for n in tree.body:
+        if not isinstance(n, ast.AsyncFunctionDef):
+            continue
+        is_route = any(isinstance(d, ast.Call)
+                       and getattr(getattr(d.func, "value", None), "id", "") == "app"
+                       for d in n.decorator_list)
+        if is_route or n.name == "lifespan":
+            out.append(n)
+    return out
+
+
+def _walk_own_scope(fn):
+    """Yield nodes in fn's own scope, skipping nested function/class bodies.
+
+    Nested sync generators (e.g. a StreamingResponse body) are executed by
+    Starlette in a threadpool, so blocking calls inside them are fine; only
+    code that runs directly in the async function must be offloaded.
+    """
+    _nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    stack = list(fn.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, _nested):
+            continue  # never descend into a nested scope
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, _nested):
+                continue
+            stack.append(child)
+
+
+def _root_name(func):
+    node = func
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
 
 
 class OffloadSourceTests(unittest.TestCase):
@@ -27,16 +59,22 @@ class OffloadSourceTests(unittest.TestCase):
         tree = ast.parse(inspect.getsource(appmod))
         raw = []
         for fn in _async_endpoints(tree):
-            for node in ast.walk(fn):
+            for node in _walk_own_scope(fn):
                 if not isinstance(node, ast.Call):
                     continue
                 f = node.func
-                if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "db":
-                    raw.append((fn.name, "db." + f.attr))
-                if (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Attribute)
-                        and f.value.attr == "bot" and isinstance(f.value.value, ast.Name)
-                        and f.value.value.id == "bot_manager"):
-                    raw.append((fn.name, "bot." + f.attr))
+                root = _root_name(f)
+                # Any db.* / group_sync.* call — including db.conn.execute,
+                # which the previous check missed because the call's value
+                # is an Attribute (`db.conn`), not a bare Name (`db`).
+                if root in ("db", "group_sync") and isinstance(f, ast.Attribute):
+                    raw.append((fn.name, f"{root}.{f.attr}"))
+                elif (root == "bot_manager" and isinstance(f, ast.Attribute)
+                        and f.attr in ("start_bot", "stop_bot", "restart_bot")):
+                    raw.append((fn.name, "bot_manager." + f.attr))
+                elif isinstance(f, ast.Name) and f.id in ("get_rank_spam_config", "build_export"):
+                    # Locally-imported blocking helpers called by bare name.
+                    raw.append((fn.name, f.id))
         self.assertEqual(raw, [], f"blocking calls still on the event loop: {raw}")
 
     def test_helper_exists_and_is_used(self):

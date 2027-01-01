@@ -50,7 +50,16 @@ jobs:
         run: python -m compileall -q .
 
       - name: Lint (pyflakes)
-        run: python -m pyflakes . || true   # warnings first; tighten later
+        run: python -m pyflakes .
 
-      - name: Run tests
-        run: python -m pytest tests -q
+      - name: Run tests with coverage gate
+        run: >-
+          python -m pytest tests -q
+          --cov=app --cov=database --cov=bot_handlers --cov=bot_manager
+          --cov=chat_activity --cov=dashboard_menu --cov=group_sync
+          --cov=tictactoe --cov=env_parse --cov=memory_guard
+          --cov=user_errors --cov=filter_media --cov=message_log
+          --cov-report=term --cov-fail-under=35
+
+      - name: Build Docker image (validates requirements.lock)
+        run: docker build -t groupbot:ci .

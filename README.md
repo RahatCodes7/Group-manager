@@ -1,9 +1,9 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11"/>
   <img src="https://img.shields.io/badge/pyTelegramBotAPI-4.x-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white" alt="pyTelegramBotAPI"/>
-  <img src="https://img.shields.io/badge/FastAPI-0.10x-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI"/>
+  <img src="https://img.shields.io/badge/FastAPI-0.170.x-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI"/>
     <img src="https://img.shields.io/badge/PostgreSQL-31648C?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL"/>
-  <img src="https://img.shields.io/badge/Pillow-9.x-3776AB?style=for-the-badge&logo=pillow&logoColor=white" alt="Pillow"/>
+  <img src="https://img.shields.io/badge/Pillow-13.x-3776AB?style=for-the-badge&logo=pillow&logoColor=white" alt="Pillow"/>
 </p>
 
 <h1 align="center">🛡️ Ultimate Group Manager</h1>
@@ -324,6 +324,10 @@ python -m uvicorn app:app --host 0.0.0.0 --port 8000
 | `ADMIN_PASSWORD` | *(open)* | Dashboard password — if set, `/` requires login at `/login` (also `DASHBOARD_PASSWORD`) |
 | `AUTH_REQUIRE_PASSWORD` | *(off)* | `1` = **fail closed**: the dashboard refuses to serve data when no `ADMIN_PASSWORD` is set (recommended — this bot stores every message) |
 | `ADMIN_SESSION_HOURS` | `720` | Dashboard login lifetime. Sessions are HMAC-signed and expire server-side |
+| `ADMIN_LEGACY_COOKIE_MIGRATION_UNTIL` | *(unset = rejected)* | Deadline (unix ts or ISO-8601 UTC) until which the legacy static `admin_auth` cookie is honored once and upgraded to a signed session; afterwards it is rejected and cleared |
+| `ADMIN_COOKIE_SECURE` | *(auto)* | Force (`1`) or disable (`0`) the `Secure` flag on the session cookie; unset = Secure on HTTPS or `X-Forwarded-Proto: https` |
+| `TRUSTED_PROXY_COUNT` | `0` | Trusted reverse-proxy hops in front of the app (use `1` on Render) so login throttling keys on the real client IP; `0` ignores `X-Forwarded-For` |
+| `LOG_RETENTION_DAYS` | `30` | Dashboard event-log retention in days; older rows are pruned daily. `0` = keep everything |
 | `OWNER_ID` | *(none)* | **Numeric** Telegram ID of the owner. Preferred over `OWNER_USERNAME`: usernames can be recycled, IDs cannot |
 | `MESSAGE_LOG_RETENTION_DAYS` | `30` | Messages older than this are deleted hourly. Set `0` to keep everything forever |
 | `FONT_DIR` | *(bundled)* | Extra font directory for the leaderboard image (bundled `fonts/` is searched automatically) |
