@@ -28,6 +28,26 @@ def _async_endpoints(tree):
     return out
 
 
+def _walk_own_scope(fn):
+    """Yield nodes in fn's own scope, skipping nested function/class bodies.
+
+    Nested sync generators (e.g. a StreamingResponse body) are executed by
+    Starlette in a threadpool, so blocking calls inside them are fine; only
+    code that runs directly in the async function must be offloaded.
+    """
+    _nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    stack = list(fn.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, _nested):
+            continue  # never descend into a nested scope
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, _nested):
+                continue
+            stack.append(child)
+
+
 def _root_name(func):
     node = func
     while isinstance(node, ast.Attribute):
@@ -40,7 +60,7 @@ class OffloadSourceTests(unittest.TestCase):
         tree = ast.parse(inspect.getsource(appmod))
         raw = []
         for fn in _async_endpoints(tree):
-            for node in ast.walk(fn):
+            for node in _walk_own_scope(fn):
                 if not isinstance(node, ast.Call):
                     continue
                 f = node.func

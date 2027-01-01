@@ -7,10 +7,11 @@ and TXT exports untouched.
 """
 import csv
 import io
+import os
 import unittest
 from datetime import datetime, timezone
 
-from message_log.exporter import build_export, csv_safe
+from message_log.exporter import build_export, csv_safe, iter_export
 
 
 def _row(**over):
@@ -91,6 +92,151 @@ class ImporterRoundTripTests(unittest.TestCase):
         self.assertEqual(by_id[1]["chat_id"], "-100777")  # supergroup mapping
         self.assertEqual(by_id[3]["text"], "rich")        # entities flattened
         self.assertEqual(by_id[3]["reply_to_user_name"], "Ann")
+
+
+class IterExportTests(unittest.TestCase):
+    """Streaming exporter must produce identical content to build_export."""
+
+    def _rows(self):
+        return [
+            _row(id=1, message_id=1, text="first"),
+            _row(id=2, message_id=2, text="=formula", user_name="@evil",
+                 reply_to_message_id=1, reply_to_text="first"),
+            _row(id=3, message_id=3, text="third 🔥"),
+        ]
+
+    def test_csv_stream_matches_buffered(self):
+        rows = self._rows()
+        buffered, _, _ = build_export(rows, "csv", chat_title="Room", chat_id="-1001")
+        streamed = "".join(iter_export(
+            iter(rows), "csv", chat_title="Room", chat_id="-1001"))
+        self.assertEqual(list(csv.reader(io.StringIO(streamed.encode("utf-8").decode("utf-8-sig")))),
+                         list(csv.reader(io.StringIO(buffered.decode("utf-8-sig")))))
+
+    def test_txt_stream_matches_buffered(self):
+        rows = self._rows()
+        buffered, _, _ = build_export(rows, "txt", chat_title="Room", chat_id="-1001")
+        streamed = "".join(iter_export(iter(rows), "txt", chat_title="Room",
+                                       chat_id="-1001", total=len(rows)))
+        self.assertEqual(streamed.rstrip("\n"), buffered.decode("utf-8"))
+
+    def test_json_stream_matches_buffered(self):
+        import json as _json
+        rows = self._rows()
+        buffered, _, _ = build_export(rows, "json", chat_title="Room", chat_id="-1001")
+        streamed = "".join(iter_export(iter(rows), "json", chat_title="Room",
+                                       chat_id="-1001", total=len(rows)))
+        got, want = _json.loads(streamed), _json.loads(buffered)
+        got.pop("exported_at"); want.pop("exported_at")
+        self.assertEqual(got, want)
+        self.assertEqual(got["message_count"], 3)
+
+    def test_csv_stream_is_lazy(self):
+        """Header chunk must be producible without pulling any rows."""
+        pulled = []
+
+        def gen():
+            for i in range(5):
+                pulled.append(i)
+                yield _row(id=i, message_id=i)
+
+        it = iter_export(gen(), "csv", chat_title="R", chat_id="-1")
+        first = next(it)
+        self.assertTrue(first.startswith("\ufeffid,sent_at"))
+        self.assertEqual(pulled, [], "rows pulled before first chunk requested")
+        next(it)
+        self.assertEqual(pulled, [0])
+
+
+class ExportBatchPaginationTests(unittest.TestCase):
+    def _fake_db(self, data, calls):
+        import types
+        from database import Database
+        fake = Database.__new__(Database)
+
+        def batch(self, chat_id, after_id=0, limit=1000):
+            calls.append((after_id, limit))
+            return [r for r in data if r["id"] > after_id][:limit]
+
+        fake.export_messages_batch = types.MethodType(batch, fake)
+        return fake
+
+    def test_pagination_walks_all_rows_in_batches(self):
+        data = [{"id": i} for i in range(1, 2501)]
+        calls = []
+        fake = self._fake_db(data, calls)
+        rows = list(fake.iter_chat_messages_for_export("c"))
+        self.assertEqual([r["id"] for r in rows], list(range(1, 2501)))
+        self.assertEqual(calls, [(0, 1000), (1000, 1000), (2000, 1000)])
+
+    def test_pagination_respects_max_rows(self):
+        data = [{"id": i} for i in range(1, 5001)]
+        calls = []
+        fake = self._fake_db(data, calls)
+        rows = list(fake.iter_chat_messages_for_export("c", max_rows=1500))
+        self.assertEqual(len(rows), 1500)
+        self.assertEqual(calls, [(0, 1000), (1000, 500)])
+
+
+@unittest.skipUnless(bool(os.environ.get("DATABASE_URL", "").strip()),
+                     "DATABASE_URL not set")
+class ExportEndpointStreamingTests(unittest.TestCase):
+    CHAT = "-100880999001"
+
+    @classmethod
+    def setUpClass(cls):
+        from database import db
+        cls.db = db
+        cls._cleanup()
+        for i in range(1, 4):
+            db.save_chat_message({
+                "chat_id": cls.CHAT, "chat_type": "supergroup",
+                "chat_title": "Stream Room", "message_id": i,
+                "user_id": "42", "user_name": "Ann", "username": "ann",
+                "content_type": "text", "text": f"msg-{i}",
+                "reply_to_message_id": None, "reply_to_user_name": "",
+                "reply_to_text": "", "sent_at": 1798761600 + i,
+            })
+
+    @classmethod
+    def _cleanup(cls):
+        with cls.db.lock:
+            c = cls.db.conn.cursor()
+            c.execute("DELETE FROM chat_messages WHERE chat_id = %s", (cls.CHAT,))
+            cls.db.conn.commit()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._cleanup()
+
+    def _client(self):
+        import importlib
+        import app as appmod
+        os.environ["ADMIN_PASSWORD"] = ""
+        importlib.reload(appmod)
+        from fastapi.testclient import TestClient
+        return TestClient(appmod.app, follow_redirects=False)
+
+    def test_csv_export_streams_seeded_rows(self):
+        r = self._client().get(f"/api/messages/export?chat_id={self.CHAT}&format=csv")
+        self.assertEqual(r.status_code, 200, r.text[:300])
+        self.assertIn("attachment", r.headers.get("content-disposition", ""))
+        parsed = list(csv.reader(io.StringIO(r.text)))
+        self.assertEqual(len(parsed), 4)  # header + 3 rows
+        self.assertEqual([row[9] for row in parsed[1:]], ["msg-1", "msg-2", "msg-3"])
+
+    def test_json_export_streams_with_count(self):
+        import json as _json
+        r = self._client().get(f"/api/messages/export?chat_id={self.CHAT}&format=json")
+        self.assertEqual(r.status_code, 200, r.text[:300])
+        payload = r.json()
+        self.assertEqual(payload["message_count"], 3)
+        self.assertEqual([m["text"] for m in payload["messages"]],
+                         ["msg-1", "msg-2", "msg-3"])
+
+    def test_bad_format_rejected(self):
+        r = self._client().get(f"/api/messages/export?chat_id={self.CHAT}&format=xml")
+        self.assertEqual(r.status_code, 400)
 
 
 if __name__ == "__main__":

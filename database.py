@@ -1785,8 +1785,13 @@ class Database:
                     logger.error(f"Error loading chat messages: {e}", exc_info=True)
                     return [], False
 
-    def iter_chat_messages_for_export(self, chat_id, max_rows=200000):
-        """All messages of one chat, oldest first (used by TXT/JSON/CSV export)."""
+    def export_messages_batch(self, chat_id, after_id=0, limit=1000):
+        """One page of a chat's messages (id > after_id, oldest first).
+
+        Used by streaming exports: short lock hold per batch, and never a
+        fetchall of the whole chat (the previous implementation materialized
+        up to 200k rows — plus every formatted copy — in memory).
+        """
         with self._read_guard():
             if not self._check_conn():
                 return []
@@ -1794,13 +1799,67 @@ class Database:
                 try:
                     c = self.conn.cursor()
                     c.execute(
-                        "SELECT * FROM chat_messages WHERE chat_id = %s ORDER BY id ASC LIMIT %s",
-                        (str(chat_id), int(max_rows)),
+                        "SELECT * FROM chat_messages WHERE chat_id = %s AND id > %s "
+                        "ORDER BY id ASC LIMIT %s",
+                        (str(chat_id), int(after_id), int(limit)),
                     )
                     return [dict(r) for r in c.fetchall()]
                 except Exception as e:
                     logger.error(f"Error exporting chat messages: {e}", exc_info=True)
                     return []
+
+    def iter_chat_messages_for_export(self, chat_id, max_rows=200000):
+        """Yield a chat's messages oldest-first in batches of 1000.
+
+        The global DB lock is taken per batch (inside export_messages_batch),
+        never across yields, so HTTP streaming cannot stall other queries.
+        Suitable for Starlette's StreamingResponse sync-iterator support
+        (each step runs in a threadpool thread).
+        """
+        after_id = 0
+        remaining = int(max_rows)
+        while remaining > 0:
+            want = min(1000, remaining)
+            batch = self.export_messages_batch(chat_id, after_id, want)
+            if not batch:
+                return
+            yield from batch
+            after_id = int(batch[-1]["id"])
+            remaining -= len(batch)
+            if len(batch) < want:
+                return
+
+    def count_chat_messages(self, chat_id):
+        """Total stored messages for a chat (export headers / progress)."""
+        with self._read_guard():
+            if not self._check_conn():
+                return 0
+            with self.lock:
+                try:
+                    c = self.conn.cursor()
+                    c.execute("SELECT COUNT(*) AS n FROM chat_messages WHERE chat_id = %s",
+                              (str(chat_id),))
+                    row = c.fetchone()
+                    return int(row["n"]) if row else 0
+                except Exception:
+                    return 0
+
+    def get_chat_title(self, chat_id):
+        """Most recently stored title for a chat (export filename/header)."""
+        with self._read_guard():
+            if not self._check_conn():
+                return ""
+            with self.lock:
+                try:
+                    c = self.conn.cursor()
+                    c.execute(
+                        "SELECT chat_title FROM chat_messages WHERE chat_id = %s "
+                        "ORDER BY id DESC LIMIT 1",
+                        (str(chat_id),))
+                    row = c.fetchone()
+                    return (row["chat_title"] or "") if row else ""
+                except Exception:
+                    return ""
 
     def get_warnings_leaderboard(self, limit=10):
         with self._read_guard():

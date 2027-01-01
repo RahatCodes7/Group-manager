@@ -1564,17 +1564,28 @@ async def api_messages(chat_id: str, before: Optional[int] = None, limit: int = 
 
 @app.get("/api/messages/export")
 async def api_messages_export(chat_id: str, format: str = "txt"):
-    from message_log import build_export
+    from message_log import iter_export, safe_filename
+    from fastapi.responses import StreamingResponse
     fmt = (format or "txt").lower()
     if fmt not in ("txt", "json", "csv"):
         return JSONResponse({"ok": False, "error": "format must be txt, json or csv"}, status_code=400)
-    rows = await run_blocking(db.iter_chat_messages_for_export, chat_id)
-    title = rows[-1]["chat_title"] if rows else ""
-    data, media_type, ext = await run_blocking(build_export, rows, fmt, chat_title=title, chat_id=str(chat_id))
-    from message_log import safe_filename
-    filename = f"{safe_filename(title, chat_id)}_messages.{ext}"
-    return Response(
-        content=data,
+    # Streamed in 1000-row batches: peak memory is one batch + one formatted
+    # row (previously the whole chat up to 200k rows sat in RAM, twice).
+    title = await run_blocking(db.get_chat_title, chat_id) or ""
+    total = await run_blocking(db.count_chat_messages, chat_id)
+    media_type = {"txt": "text/plain", "json": "application/json", "csv": "text/csv"}[fmt]
+    filename = f"{safe_filename(title, chat_id)}_messages.{fmt}"
+
+    def _stream():
+        # Sync generator: Starlette iterates it in a threadpool, so the DB
+        # batches never touch the event loop (and the DB lock is released
+        # between batches rather than held for the whole download).
+        for chunk in iter_export(db.iter_chat_messages_for_export(chat_id), fmt,
+                                 chat_title=title, chat_id=str(chat_id), total=total):
+            yield chunk.encode("utf-8")
+
+    return StreamingResponse(
+        _stream(),
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
